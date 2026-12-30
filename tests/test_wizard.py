@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """Мастер с подставной VM: проверяем страницы, порядок шагов и что секреты не попадают в HTML."""
+import http.client
 import re
 import threading
 import types
@@ -83,6 +84,23 @@ class WizardTests(unittest.TestCase):
         except urllib.error.HTTPError as e:
             return e.code, e.read().decode("utf-8")
 
+    def raw_post(self, path, body=b"", headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.httpd.server_address[1], timeout=10)
+        try:
+            conn.request("POST", path, body=body, headers=headers or {})
+            resp = conn.getresponse()
+            return resp.status, resp.read().decode("utf-8")
+        finally:
+            conn.close()
+
+    def test_bad_content_length_is_400(self):
+        status, _ = self.raw_post("/start", body=b"", headers={"Content-Length": "abc"})
+        self.assertEqual(status, 400)
+
+    def test_oversized_content_length_is_413(self):
+        status, _ = self.raw_post("/start", body=b"", headers={"Content-Length": str(wizard.MAX_POST_BYTES + 1)})
+        self.assertEqual(status, 413)
+
     def test_first_page_and_csrf_protection(self):
         status, page = self.get()
         self.assertEqual(status, 200)
@@ -140,6 +158,26 @@ class WizardTests(unittest.TestCase):
         self.assertIn("ssh оборвался", page)
         with urllib.request.urlopen(base + "/restart", timeout=10) as r:
             self.assertIn("my.telegram.org", r.read().decode("utf-8"))
+
+
+class AskErrorTests(unittest.TestCase):
+    st = types.SimpleNamespace(vm_key="k", vm_user="u", vm_host="h", vm_dir="/d")
+
+    def test_remote_factory_runtime_error_returns_gone_without_ask(self):
+        def boom():
+            raise RuntimeError("ssh не поднялся")
+
+        wiz = wizard.Wizard(self.st, remote_factory=boom)
+        self.assertEqual(wiz.ask({"action": "start"}), {"event": "gone", "message": "ssh не поднялся"})
+        self.assertEqual(wiz.step, "failed")
+
+    def test_remote_factory_os_error_returns_gone_without_ask(self):
+        def boom():
+            raise OSError("нет устройства")
+
+        wiz = wizard.Wizard(self.st, remote_factory=boom)
+        self.assertEqual(wiz.ask({"action": "start"}), {"event": "gone", "message": "нет устройства"})
+        self.assertEqual(wiz.step, "failed")
 
 
 if __name__ == "__main__":

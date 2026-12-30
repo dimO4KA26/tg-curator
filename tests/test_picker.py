@@ -1,5 +1,7 @@
 # -*- coding: utf-8 -*-
 """Страница выбора каналов с подставной VM: что показывается и что уходит на VM."""
+import http.client
+import threading
 import unittest
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -75,6 +77,33 @@ class PickerTests(unittest.TestCase):
         page = self.p.render_get()
         self.assertIn("сессия Telegram не активна", page)
         self.assertIn("Попробовать снова", page)
+
+
+class PickerHttpTests(unittest.TestCase):
+    def setUp(self):
+        self.remote = FakeRemote()
+        self.p = picker.Picker(SimpleNamespace(), remote_factory=lambda: self.remote)
+        self.httpd = picker.make_server(self.p, port=0)
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+        self.addCleanup(self.httpd.server_close)
+        self.addCleanup(self.httpd.shutdown)
+
+    def raw_post(self, path, body=b"", headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.httpd.server_address[1], timeout=10)
+        try:
+            conn.request("POST", path, body=body, headers=headers or {})
+            resp = conn.getresponse()
+            return resp.status, resp.read().decode("utf-8")
+        finally:
+            conn.close()
+
+    def test_bad_content_length_is_400(self):
+        status, _ = self.raw_post("/save", body=b"", headers={"Content-Length": "abc"})
+        self.assertEqual(status, 400)
+
+    def test_oversized_content_length_is_413(self):
+        status, _ = self.raw_post("/save", body=b"", headers={"Content-Length": str(picker.MAX_POST_BYTES + 1)})
+        self.assertEqual(status, 413)
 
 
 if __name__ == "__main__":

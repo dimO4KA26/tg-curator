@@ -81,7 +81,24 @@ CREATE TABLE IF NOT EXISTS digest_items (           -- что уже показ�
     kind       TEXT NOT NULL CHECK (kind IN ('main', 'borderline')),
     message_id INTEGER NOT NULL                     -- сообщение бота с кнопками 👍/👎
 );
+CREATE UNIQUE INDEX IF NOT EXISTS digest_items_unique ON digest_items(digest_id, post_id);
 """
+
+
+def dedupe_digest_items(conn):
+    """Для старых баз: убирает повторные строки (digest_id, post_id), оставляя самую первую.
+    Возвращает число пар, в которых были дубли."""
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='digest_items'").fetchone() is None:
+        return 0
+    dupes = conn.execute("SELECT digest_id, post_id FROM digest_items "
+                         "GROUP BY digest_id, post_id HAVING COUNT(*) > 1").fetchall()
+    for digest_id, post_id in dupes:
+        keep = conn.execute("SELECT MIN(rowid) FROM digest_items WHERE digest_id=? AND post_id=?",
+                            (digest_id, post_id)).fetchone()[0]
+        conn.execute("DELETE FROM digest_items WHERE digest_id=? AND post_id=? AND rowid != ?",
+                     (digest_id, post_id, keep))
+    conn.commit()
+    return len(dupes)
 
 
 def now():
@@ -97,7 +114,14 @@ def connect(path):
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA foreign_keys=ON")
-    conn.executescript(SCHEMA)
+    try:
+        conn.executescript(SCHEMA)
+    except sqlite3.IntegrityError:
+        # В старых базах без уникального индекса могли накопиться дубли (digest_id, post_id):
+        # чистим их и применяем схему снова. Остальные ошибки целостности уходят наверх.
+        conn.rollback()
+        dedupe_digest_items(conn)
+        conn.executescript(SCHEMA)
     conn.commit()
     return conn
 
@@ -205,6 +229,14 @@ def labels(conn, limit=200):
         "SELECT l.post_id, l.label, l.source, l.updated_at, p.text, p.link, c.title AS channel_title "
         "FROM labels l JOIN posts p ON p.id = l.post_id JOIN channels c ON c.id = p.channel_id "
         "ORDER BY l.updated_at DESC, l.post_id DESC LIMIT ?", (limit,)).fetchall()
+
+
+def labels_by_sign(conn, label, limit=5):
+    """Последние limit меток одного знака (1 = 👍, -1 = 👎) вместе с текстом поста."""
+    return conn.execute(
+        "SELECT l.post_id, l.label, l.source, l.updated_at, p.text, p.link, c.title AS channel_title "
+        "FROM labels l JOIN posts p ON p.id = l.post_id JOIN channels c ON c.id = p.channel_id "
+        "WHERE l.label = ? ORDER BY l.updated_at DESC, l.post_id DESC LIMIT ?", (label, limit)).fetchall()
 
 
 def current_profile(conn):

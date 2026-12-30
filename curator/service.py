@@ -8,7 +8,7 @@ import time
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from . import collector, db, dialogs, digest, feedback, scorer
+from . import collector, config, db, dialogs, digest, feedback, scorer
 from .bot import Bot
 
 
@@ -39,12 +39,36 @@ def poll_loop(st, bot, stop, log):
         conn.close()
 
 
+def slot_timestamp(slot):
+    """UTC timestamp слота (int) для meta.last_digest_slot; None, если слота нет."""
+    return int(slot.timestamp()) if slot is not None else None
+
+
+def parse_last_slot(value, zone):
+    """last_digest_slot → UTC timestamp (int). Понимает новый int и старый формат «YYYY-MM-DD HH:MM»
+    (местное время зоны zone, как и записывалось раньше)."""
+    if value is None or value == "" or isinstance(value, bool):
+        return 0
+    if isinstance(value, (int, float)):
+        return int(value)
+    if isinstance(value, str):
+        s = value.strip()
+        if s.lstrip("-").isdigit():
+            return int(s)
+        try:
+            dt = datetime.strptime(s, "%Y-%m-%d %H:%M")
+        except ValueError:
+            return 0
+        return int(dt.replace(tzinfo=ZoneInfo(zone)).timestamp())
+    return 0
+
+
 def note_error(st, error):
     """Полный след ошибки — в файл на VM (в журнале службы только краткая строка)."""
     import traceback
-    (st.root / "data").mkdir(parents=True, exist_ok=True)
-    with open(st.root / "data" / "service_error.log", "a", encoding="utf-8") as f:
-        f.write(f"{datetime.now():%Y-%m-%d %H:%M:%S} {type(error).__name__}: {error}\n{traceback.format_exc()}\n")
+    config.append_error_log(
+        st.root / "data" / "service_error.log",
+        f"{datetime.now():%Y-%m-%d %H:%M:%S} {type(error).__name__}: {error}\n{traceback.format_exc()}\n")
 
 
 def run(st, log=print, stop=None):
@@ -54,7 +78,7 @@ def run(st, log=print, stop=None):
     bot = Bot(os.environ.get("TELEGRAM_BOT_TOKEN", "").strip())
     poller = threading.Thread(target=poll_loop, args=(st, bot, stop, log), daemon=True)
     poller.start()
-    next_collect, last_slot = 0.0, db.get_meta(conn, "last_digest_slot", "")
+    next_collect, last_slot = 0.0, 0
     zone = tz = None
     log(f"служба запущена: сбор каждые {st.collect_interval_min} мин, подборка по расписанию")
     while not stop.is_set():
@@ -64,6 +88,7 @@ def run(st, log=print, stop=None):
             if tz is None or zone != schedule["timezone"]:      # расписание можно поменять на странице выбора
                 zone = schedule["timezone"]
                 tz = ZoneInfo(zone)
+                last_slot = parse_last_slot(db.get_meta(conn, "last_digest_slot", ""), zone)
             now = datetime.now(tz)
             if time.time() >= next_collect:
                 started = time.time()
@@ -75,8 +100,8 @@ def run(st, log=print, stop=None):
                     f"проблемных каналов {result.get('errors', 0) + result.get('flood_waits', 0)}; оценено {done} из {pending}")
                 next_collect = time.time() + st.collect_interval_min * 60
             slot = current_slot(now, schedule["times"])
-            key = slot.strftime("%Y-%m-%d %H:%M") if slot else ""
-            if key and key > last_slot:
+            key = slot_timestamp(slot)              # UTC timestamp: смена часового пояса не сдвигает отметку
+            if key is not None and key > last_slot:
                 digest.send(st, conn, bot, zone, now=now, log=log)
                 last_slot = key
                 db.set_meta(conn, "last_digest_slot", key)

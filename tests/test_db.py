@@ -68,6 +68,26 @@ class DbTests(unittest.TestCase):
         st = db.stats(self.conn)
         self.assertEqual((st["👍"], st["👎"], st["Постов в базе"]), (0, 2, 2))
 
+    def test_digest_items_unique_index_and_migration(self):
+        db.add_posts(self.conn, [(post(1), "")])
+        pid = self.post_id(1)
+        db.create_digest(self.conn, 1)
+        db.add_digest_item(self.conn, 1, pid, "main", 500)
+        with self.assertRaises(Exception):                     # индекс на месте — дубли не проходят
+            self.conn.execute("INSERT INTO digest_items VALUES (1, ?, 'main', 500)", (pid,))
+        # Симулируем старую базу: снимаем индекс, вставляем дубль, переоткрываем — миграция чистит дубли.
+        self.conn.execute("DROP INDEX IF EXISTS digest_items_unique")
+        self.conn.execute("INSERT INTO digest_items VALUES (1, ?, 'main', 500)", (pid,))
+        self.conn.commit()
+        self.conn.close()
+        self.conn = db.connect(Path(self.tmp.name) / "data" / "curator.db")
+        self.addCleanup(self.conn.close)
+        self.assertEqual(self.conn.execute("SELECT count(*) FROM digest_items").fetchone()[0], 1)
+        self.assertIsNotNone(self.conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='index' AND name='digest_items_unique'").fetchone())
+        with self.assertRaises(Exception):
+            self.conn.execute("INSERT INTO digest_items VALUES (1, ?, 'main', 500)", (pid,))
+
     def test_profiles_are_versioned(self):
         self.assertIsNone(db.current_profile(self.conn))
         self.assertEqual(db.add_profile(self.conn, "Профиль 1", ["ai"], ["шум"], 6, origin="initial"), 1)

@@ -21,6 +21,19 @@ from urllib.parse import parse_qs
 
 STEP_TIMEOUT_S = 240          # сколько ждать ответа VM: Telegram может думать
 DONE_LIFETIME_S = 15 * 60     # после «Готово» мастер живёт ещё столько, чтобы перечитать страницу
+MAX_POST_BYTES = 65_536       # предел размера POST-формы мастера (64 КБ)
+BAD_LENGTH = (400, "<html><body>Некорректный Content-Length.</body></html>")
+TOO_LARGE = (413, "<html><body>Слишком большой запрос.</body></html>")
+
+
+def check_content_length(headers, max_bytes=MAX_POST_BYTES):
+    """Проверяет Content-Length: None, если в пределах лимита, иначе (статус, текст ответа)."""
+    raw = headers.get("Content-Length")
+    if raw is None or not re.fullmatch(r"[0-9]+", raw.strip()):
+        return BAD_LENGTH
+    if int(raw.strip()) > max_bytes:
+        return TOO_LARGE
+    return None
 
 PAGE = """<!doctype html><html lang="ru"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>{title} — tg-curator</title>
@@ -147,6 +160,7 @@ class Wizard:
                     self.remote = self.remote_factory()
                 except (RuntimeError, OSError) as e:
                     self.step, self.error = "failed", str(e)
+                    return {"event": "gone", "message": self.error}
             try:
                 return self.remote.ask(req)
             except RuntimeError as e:
@@ -320,18 +334,20 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
-        path = self.path.split("?")[0]
-        if path == "/restart":
+        if self.path.split("?")[0] == "/restart":
             self.app.restart()
-        if path == "/quit" and self.app.http:
-            self.reply(200, "<html><body>Мастер закрыт.</body></html>")
-            threading.Thread(target=self.app.http.shutdown).start()
-            return
         self.reply(200, self.app.render())
 
     def do_POST(self):
-        n = int(self.headers.get("Content-Length") or 0)
-        params = {k: v[0] for k, v in parse_qs(self.rfile.read(n).decode("utf-8")).items()}
+        bad = check_content_length(self.headers)
+        if bad:
+            return self.reply(*bad)
+        n = int(self.headers.get("Content-Length").strip())
+        try:
+            body = self.rfile.read(n).decode("utf-8")
+        except UnicodeDecodeError:
+            return self.reply(400, "<html><body>Некорректное тело запроса.</body></html>")
+        params = {k: v[0] for k, v in parse_qs(body).items()}
         if params.pop("csrf", None) != self.app.csrf:
             return self.reply(403, "<html><body>Форма устарела — обнови страницу.</body></html>")
         self.reply(200, self.app.render_post(self.path, params))

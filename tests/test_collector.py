@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 """Сборщик на фейковом клиенте: никаких обращений к Telegram."""
 import asyncio
+import os
+import stat
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -10,7 +12,8 @@ from unittest import mock
 
 from curator import collector, db
 
-NOW = datetime(2026, 12, 27, 12, 0, tzinfo=timezone.utc)
+# Относительно текущего времени, чтобы тесты не зависели от даты запуска (окно сборщика — последние 24 ч)
+NOW = datetime.now(timezone.utc).replace(microsecond=0)
 LONG = "Достаточно длинный текст, чтобы пройти порог в восемьдесят символов, и даже с запасом."
 LONG2 = "Совсем другой длинный текст, который тоже проходит порог и отличается от первого."
 A, B, OFF = -1000000000001, -1000000000002, -1000000000003
@@ -106,6 +109,29 @@ class CollectTests(unittest.TestCase):
         _, total = self.collect({A: RuntimeError("нет канала")})
         self.assertEqual((total.get("errors", 0), total.get("new", 0)), (1, 0))        # у Б ничего нового, А снова отложен
         self.assertIn("нет канала", (self.st.root / "data" / "collector_error.log").read_text(encoding="utf-8"))
+
+    def test_failed_channel_does_not_poison_shared_seen(self):
+        """Пост из упавшего канала не должен считаться репостом в следующем рабочем канале."""
+        shared = LONG
+
+        class FailsAfterFirst(FakeClient):
+            async def iter_messages(self, cid, **kw):
+                if cid == A:
+                    yield msg(5, shared)
+                    raise RuntimeError("обрыв после прочтения поста")
+                async for m in super().iter_messages(cid, **kw):
+                    yield m
+
+        self.feeds = {B: [msg(3, shared)]}
+        client = FailsAfterFirst(self.feeds)
+        total = asyncio.run(collector.collect(client, self.st, self.conn, None, log=lambda *a: None))
+        self.assertEqual((total.get("errors"), total.get("new"), total.get("repost", 0)), (1, 1, 0))
+        self.assertEqual(self.titles(), ["Б"])
+        self.assertEqual((db.last_msg_id(self.conn, A), db.last_msg_id(self.conn, B)), (0, 3))
+        self.assertIn("обрыв после прочтения поста",
+                      (self.st.root / "data" / "collector_error.log").read_text(encoding="utf-8"))
+        if os.name != "nt":
+            self.assertEqual(stat.S_IMODE((self.st.root / "data" / "collector_error.log").stat().st_mode), 0o600)
 
 
 if __name__ == "__main__":

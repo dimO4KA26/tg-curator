@@ -2,6 +2,7 @@
 # -*- coding: utf-8 -*-
 """Настройки: config.toml (обычные) + .env (секреты). Секреты в код и в git не попадают."""
 import os
+import tempfile
 import time
 import tomllib
 from dataclasses import dataclass
@@ -58,6 +59,18 @@ class Settings:
     vm_user: str
     vm_key: str
     vm_dir: str
+    owner_chat_id: int | None = None
+
+
+def parse_owner_chat_id(raw):
+    """OWNER_CHAT_ID: пусто = не задан, иначе только целое число."""
+    raw = (raw or "").strip()
+    if not raw:
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        raise ConfigError("OWNER_CHAT_ID: ожидается целое число (chat_id владельца в Telegram)") from None
 
 
 def load_env(path=None):
@@ -76,6 +89,8 @@ def load_env(path=None):
             raise ConfigError(f"{path.name}, строка {n}: ожидалось ИМЯ=ЗНАЧЕНИЕ")
         if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
             value = value[1:-1]
+        if key == "OWNER_CHAT_ID":
+            parse_owner_chat_id(value)
         names.append(key)
         os.environ.setdefault(key, value)
     return names
@@ -121,6 +136,7 @@ def load(path=None, env=True):
             raise ConfigError(f"[digest].times: {t!r} — ожидалось ЧЧ:ММ") from None
 
     home = path.parent
+    owner_chat_id = parse_owner_chat_id(os.environ.get("OWNER_CHAT_ID"))
     return Settings(
         root=home,
         db_path=home / "data" / "curator.db",
@@ -151,6 +167,7 @@ def load(path=None, env=True):
         vm_user=raw.get("vm", {}).get("user", "ubuntu"),
         vm_key=raw.get("vm", {}).get("key", ""),
         vm_dir=raw.get("vm", {}).get("dir", ""),
+        owner_chat_id=owner_chat_id,
     )
 
 
@@ -162,6 +179,7 @@ def missing_secrets(st):
 
 def write_env(path, values):
     """Записывает в .env только переданные переменные, остальное сохраняя. Пустое значение = убрать.
+    Атомарно: временный файл в той же папке с правами 600 → flush + fsync → os.replace.
     Файл всегда получается с правами 600 и с LF-переносами (CRLF ломает ключи при чтении из shell)."""
     for key, value in values.items():
         if not key.isidentifier() or "\n" in value or "\r" in value:
@@ -180,7 +198,32 @@ def write_env(path, values):
             out.append(raw)
     out += [f"{k}={v}" for k, v in values.items() if k not in done and v != ""]
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "w", encoding="utf-8", newline="\n") as f:
-        f.write("\n".join(out) + "\n")
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    tmp = Path(tmp_name)
+    try:
+        os.chmod(tmp, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+            f.write("\n".join(out) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    return path
+
+
+def append_error_log(path, text, max_bytes=1_048_576):
+    """Дописывает текст в лог ошибок. При размере больше max_bytes сдвигает старый лог в *.1.
+    Папка создаётся сама, права файла — 600 (в логах бывают подробности с сервера)."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists() and path.stat().st_size > max_bytes:
+        os.replace(path, path.with_name(path.name + ".1"))
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    with os.fdopen(fd, "a", encoding="utf-8") as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
     path.chmod(0o600)
     return path

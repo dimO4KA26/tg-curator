@@ -13,6 +13,7 @@ from . import wizard
 from .wizard import PAGE, Remote, esc
 
 LIFETIME_S = 3 * 3600       # страница живёт столько, потом закрывается сама
+MAX_POST_BYTES = 1_048_576  # предел размера POST-формы выбора каналов (1 МБ)
 MODES = (("core", "всё"), ("peripheral", "через фильтр"))
 STYLE = """<style>
 .row{display:flex;gap:10px;align-items:flex-start;border-bottom:1px solid #222;padding:6px 0}
@@ -155,9 +156,9 @@ document.querySelectorAll('input[name=c]').forEach(function(c){{c.onchange=n}});
 class Handler(BaseHTTPRequestHandler):
     app = None
 
-    def reply(self, text):
+    def reply(self, text, status=200):
         body = text.encode("utf-8")
-        self.send_response(200)
+        self.send_response(status)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
@@ -165,17 +166,20 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def do_GET(self):
-        if self.path.split("?")[0] == "/quit" and self.app.http:
-            self.reply("<html><body>Страница закрыта.</body></html>")
-            threading.Thread(target=self.app.http.shutdown).start()
-            return
         self.reply(self.app.render_get())
 
     def do_POST(self):
-        n = int(self.headers.get("Content-Length") or 0)
-        params = parse_qs(self.rfile.read(n).decode("utf-8"))
+        bad = wizard.check_content_length(self.headers, MAX_POST_BYTES)
+        if bad:
+            return self.reply(bad[1], bad[0])
+        n = int(self.headers.get("Content-Length").strip())
+        try:
+            body = self.rfile.read(n).decode("utf-8")
+        except UnicodeDecodeError:
+            return self.reply("<html><body>Некорректное тело запроса.</body></html>", 400)
+        params = parse_qs(body)
         if params.pop("csrf", [None])[0] != self.app.csrf:
-            return self.reply("<html><body>Форма устарела — обнови страницу.</body></html>")
+            return self.reply("<html><body>Форма устарела — обнови страницу.</body></html>", 403)
         self.reply(self.app.render_post(self.path, params))
 
     def log_message(self, *args):

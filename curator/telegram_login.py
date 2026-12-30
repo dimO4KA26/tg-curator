@@ -33,9 +33,8 @@ def describe_error(st, e):
     seconds = getattr(e, "seconds", None)
     if seconds:
         return f"Слишком много попыток. Telegram просит подождать {int(seconds) // 60 + 1} мин"
-    (st.root / "data").mkdir(parents=True, exist_ok=True)
-    with open(st.root / "data" / "login_error.log", "a", encoding="utf-8") as f:
-        traceback.print_exc(file=f)
+    config.append_error_log(st.root / "data" / "login_error.log",
+                            "".join(traceback.format_exception(type(e), e, e.__traceback__)))
     return f"Внутренняя ошибка ({type(e).__name__}). Подробности — в data/login_error.log на VM"
 
 

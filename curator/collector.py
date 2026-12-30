@@ -59,7 +59,7 @@ async def collect(client, st, conn, exclude=None, log=print):
         cid, mode = row["id"], row["mode"]
         last = db.last_msg_id(conn, cid)
         kwargs, since = window(st, last)
-        items, top, dropped, failed = [], last, Counter(), False
+        items, channel_seen, top, dropped, failed = [], set(), last, Counter(), False
         try:
             async for msg in client.iter_messages(cid, **kwargs):
                 if since and msg.date < since:
@@ -70,10 +70,10 @@ async def collect(client, st, conn, exclude=None, log=print):
                 h = prefilter.text_hash(post.text) if ok else ""
                 if not ok:
                     dropped[why] += 1
-                elif h in seen or db.duplicate_of(conn, h):
-                    dropped["repost"] += 1          # тот же текст уже видели в другом канале
+                elif h in channel_seen or h in seen or db.duplicate_of(conn, h):
+                    dropped["repost"] += 1          # тот же текст уже видели в этом или другом канале
                 else:
-                    seen.add(h)
+                    channel_seen.add(h)
                     items.append((post, h))
         except Exception as e:                      # один пропавший канал не должен ронять проход
             failed = True
@@ -86,10 +86,13 @@ async def collect(client, st, conn, exclude=None, log=print):
                 await asyncio.sleep(seconds + 1)
             else:
                 total["errors"] += 1
-                with open(st.root / "data" / "collector_error.log", "a", encoding="utf-8") as f:
-                    f.write(f"{datetime.now():%Y-%m-%d %H:%M:%S} канал {cid}: {type(e).__name__}: {e}\n{traceback.format_exc()}")
+                config.append_error_log(
+                    st.root / "data" / "collector_error.log",
+                    f"{datetime.now():%Y-%m-%d %H:%M:%S} канал {cid}: {type(e).__name__}: {e}\n{traceback.format_exc()}")
                 log(f"канал {cid}: ошибка {type(e).__name__}, подробности в data/collector_error.log")
             items = []                              # недочитанный канал оставим на следующий проход целиком
+        if not failed:                              # хеши упавшего канала не должны глушить репосты в рабочих каналах
+            seen.update(channel_seen)
         total["new"] += db.add_posts(conn, items)
         total.update(dropped)
         if not failed and top > last:               # отметка двигается, только если канал прочитан целиком

@@ -117,6 +117,7 @@ class FeedbackTests(unittest.TestCase):
         self.conn = db.connect(Path(tmp.name) / "curator.db")
         self.addCleanup(self.conn.close)
         self.st = type("St", (), {})()
+        db.set_meta(self.conn, "chat_id", ME)               # владелец закреплён, как после первого /start
         db.upsert_channel(self.conn, -1001, title="Канал")
         db.add_profile(self.conn, "Профиль", threshold=6, origin="initial")
         db.add_posts(self.conn, [(Post(channel_id=-1001, msg_id=1, date=db.now(), text="Пост"), "")])
@@ -127,6 +128,7 @@ class FeedbackTests(unittest.TestCase):
     def test_button_tap_is_stored_with_its_source(self):
         bot = FakeBot()
         feedback.on_update(self.st, self.conn, bot, {"callback_query": {"id": "cq1", "data": f"u{self.pid}",
+                                                                        "from": {"id": ME},
                                                                         "message": {"message_id": 77, "chat": {"id": ME}}}})
         labels = db.labels(self.conn)
         self.assertEqual([(r["post_id"], r["label"], r["source"]) for r in labels], [(self.pid, 1, "borderline")])
@@ -134,12 +136,46 @@ class FeedbackTests(unittest.TestCase):
         self.assertEqual(methods, ["editMessageReplyMarkup", "answerCallbackQuery"])
         self.assertEqual(bot.calls[0][1]["reply_markup"]["inline_keyboard"][0][0]["text"], "👍 ✅")
         feedback.on_update(self.st, self.conn, bot, {"callback_query": {"id": "cq2", "data": f"d{self.pid}",
+                                                                        "from": {"id": ME},
                                                                         "message": {"message_id": 77, "chat": {"id": ME}}}})
         self.assertEqual(db.labels(self.conn)[0]["label"], -1)      # можно передумать
         feedback.on_update(self.st, self.conn, bot, {"callback_query": {"id": "cq3", "data": "x1"}})
         self.assertEqual(len(bot.calls), 4)                          # чужие кнопки игнорируются
 
+    def test_foreign_callback_is_ignored(self):
+        bot = FakeBot()
+        feedback.on_update(self.st, self.conn, bot, {"callback_query": {"id": "cq", "data": f"u{self.pid}",
+                                                                        "from": {"id": 999},
+                                                                        "message": {"message_id": 77, "chat": {"id": ME}}}})
+        feedback.on_update(self.st, self.conn, bot, {"callback_query": {"id": "cq", "data": f"d{self.pid}",
+                                                                        "from": {"id": ME},
+                                                                        "message": {"message_id": 77, "chat": {"id": 999}}}})
+        self.assertEqual(db.labels(self.conn), [])
+        self.assertEqual(bot.calls, [])
+
+    def test_owner_chat_id_rejects_foreign_updates(self):
+        st = type("St", (), {"owner_chat_id": ME})()
+        bot = FakeBot()
+        feedback.on_update(st, self.conn, bot, {"message": {"chat": {"id": 999, "type": "private"}, "text": "/start"}})
+        feedback.on_update(st, self.conn, bot, {"message": {"chat": {"id": 999, "type": "private"}, "text": "/stats"}})
+        feedback.on_update(st, self.conn, bot, {"callback_query": {"id": "cq", "data": f"u{self.pid}",
+                                                                   "from": {"id": 999},
+                                                                   "message": {"message_id": 77, "chat": {"id": 999}}}})
+        self.assertEqual(bot.calls, [])
+        self.assertEqual(db.labels(self.conn), [])
+        feedback.on_update(st, self.conn, bot, {"message": {"chat": {"id": ME, "type": "private"}, "text": "/start"}})
+        self.assertEqual(len(bot.calls), 1)                          # владелец по OWNER_CHAT_ID обслуживается
+
+    def test_pinned_owner_rejects_foreign_messages(self):
+        st = type("St", (), {})()
+        bot = FakeBot()
+        feedback.on_update(st, self.conn, bot, {"message": {"chat": {"id": 999, "type": "private"}, "text": "/start"}})
+        self.assertEqual(db.get_meta(self.conn, "chat_id"), ME)     # закреплённый владелец не перезаписывается
+        self.assertEqual(bot.calls, [])
+
     def test_first_private_message_pins_the_owner(self):
+        self.conn.execute("DELETE FROM meta WHERE key='chat_id'")
+        self.conn.commit()                                # закрепления ещё нет — владельцем станет первый написавший
         bot = FakeBot()
         feedback.on_update(self.st, self.conn, bot, {"message": {"chat": {"id": 222, "type": "private"}, "text": "/start"}})
         self.assertEqual(db.get_meta(self.conn, "chat_id"), 222)
@@ -158,6 +194,7 @@ class FeedbackTests(unittest.TestCase):
                 return super().call(method, payload)
         bot = AngryBot()
         feedback.on_update(self.st, self.conn, bot, {"callback_query": {"id": "c", "data": f"u{self.pid}",
+                                                                        "from": {"id": ME},
                                                                         "message": {"message_id": 77, "chat": {"id": ME}}}})
         self.assertEqual(bot.calls[0][0], "answerCallbackQuery")
 
@@ -169,6 +206,21 @@ class SlotTests(unittest.TestCase):
         self.assertEqual(service.current_slot(datetime(2026, 12, 27, 10, 0, tzinfo=tz), times).strftime("%Y-%m-%d %H:%M"), "2026-12-27 09:00")
         self.assertEqual(service.current_slot(datetime(2026, 12, 27, 20, 0, tzinfo=tz), times).strftime("%Y-%m-%d %H:%M"), "2026-12-27 20:00")
         self.assertEqual(service.current_slot(datetime(2026, 12, 27, 8, 0, tzinfo=tz), times).strftime("%Y-%m-%d %H:%M"), "2026-12-26 20:00")
+
+    def test_last_digest_slot_compatibility(self):
+        """Новый формат — UTC timestamp (int); старый «YYYY-MM-DD HH:MM» читается в зоне профиля."""
+        from zoneinfo import ZoneInfo
+        tz = ZoneInfo("Europe/Chisinau")
+        slot = datetime(2026, 12, 27, 9, 0, tzinfo=tz)
+        ts = int(slot.timestamp())
+        self.assertEqual(service.parse_last_slot(slot.strftime("%Y-%m-%d %H:%M"), "Europe/Chisinau"), ts)
+        self.assertEqual(service.parse_last_slot(ts, "Europe/Chisinau"), ts)          # новый int
+        self.assertEqual(service.parse_last_slot(str(ts), "Europe/Chisinau"), ts)     # int строкой
+        self.assertEqual(service.parse_last_slot("", "Europe/Chisinau"), 0)
+        self.assertEqual(service.parse_last_slot(None, "Europe/Chisinau"), 0)
+        self.assertEqual(service.parse_last_slot("мусор", "Europe/Chisinau"), 0)
+        self.assertEqual(service.slot_timestamp(slot), ts)
+        self.assertIsNone(service.slot_timestamp(None))
 
     def test_service_loop_runs_collect_and_score_on_first_turn(self):
         """Первый оборот цикла под настоящей зоной: раньше здесь падало на ZoneInfo(None)."""

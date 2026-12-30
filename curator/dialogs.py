@@ -158,9 +158,8 @@ async def pipe_loop(st, selftest):
         except (ValueError, config.ConfigError) as e:
             emit("error", message=str(e))
         except Exception as e:
-            (st.root / "data").mkdir(parents=True, exist_ok=True)
-            with open(st.root / "data" / "dialogs_error.log", "a", encoding="utf-8") as f:
-                traceback.print_exc(file=f)
+            config.append_error_log(st.root / "data" / "dialogs_error.log",
+                                    "".join(traceback.format_exception(type(e), e, e.__traceback__)))
             emit("error", message=f"Внутренняя ошибка ({type(e).__name__}). Подробности — в data/dialogs_error.log на VM")
     conn.close()
 
