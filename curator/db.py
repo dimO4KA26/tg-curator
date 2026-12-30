@@ -14,6 +14,8 @@ from collections.abc import Mapping
 from datetime import datetime
 from pathlib import Path
 
+from .urlnorm import normalize_url
+
 MODES = ("core", "peripheral", "muted")
 SOURCE_KINDS = ("telegram", "rss", "hn", "github", "devto", "reddit", "x", "tavily")
 DEFAULT_CATEGORY = "Общее"
@@ -69,6 +71,7 @@ CREATE TABLE IF NOT EXISTS posts (
     text_hash  TEXT NOT NULL DEFAULT '',          -- '' у постов без текста
     source_id  INTEGER,
     category   TEXT NOT NULL DEFAULT 'Общее',
+    canonical_url TEXT NOT NULL DEFAULT '',
     created_at INTEGER NOT NULL,
     UNIQUE (channel_id, msg_id)
 );
@@ -152,6 +155,14 @@ def _ensure_post_columns(conn):
         conn.execute("ALTER TABLE posts ADD COLUMN source_id INTEGER")
     if "category" not in cols:
         conn.execute("ALTER TABLE posts ADD COLUMN category TEXT NOT NULL DEFAULT 'Общее'")
+    if "canonical_url" not in cols:
+        # Только ALTER: живую таблицу posts не пересобираем и данные не трогаем,
+        # кроме дозаполнения нового поля из уже сохранённого link.
+        conn.execute("ALTER TABLE posts ADD COLUMN canonical_url TEXT NOT NULL DEFAULT ''")
+        for post_id, link in conn.execute("SELECT id, link FROM posts WHERE link != ''").fetchall():
+            canonical = normalize_url(link)
+            if canonical:
+                conn.execute("UPDATE posts SET canonical_url=? WHERE id=?", (canonical, post_id))
     cols = _table_info(conn, "posts")
     if cols.get("channel_id") and cols["channel_id"]["notnull"]:
         _rebuild_posts_with_nullable_channel(conn)
@@ -182,6 +193,7 @@ def _rebuild_posts_with_nullable_channel(conn):
                 text_hash  TEXT NOT NULL DEFAULT '',
                 source_id  INTEGER,
                 category   TEXT NOT NULL DEFAULT 'Общее',
+                canonical_url TEXT NOT NULL DEFAULT '',
                 created_at INTEGER NOT NULL,
                 UNIQUE (channel_id, msg_id)
             )
@@ -189,9 +201,9 @@ def _rebuild_posts_with_nullable_channel(conn):
         conn.execute("""
             INSERT INTO posts__source_migration
               (id, channel_id, msg_id, date, text, has_media, media_type, fwd_from, link, text_hash,
-               source_id, category, created_at)
+               source_id, category, canonical_url, created_at)
             SELECT id, channel_id, msg_id, date, text, has_media, media_type, fwd_from, link, text_hash,
-                   source_id, category, created_at
+                   source_id, category, canonical_url, created_at
             FROM posts
         """)
         conn.execute("DROP TABLE posts")
@@ -209,6 +221,7 @@ def _ensure_post_indexes(conn):
     # в SQLite иначе разрешил бы бесконечное число одинаковых строк.
     conn.execute("CREATE INDEX IF NOT EXISTS posts_date ON posts(date)")
     conn.execute("CREATE INDEX IF NOT EXISTS posts_hash ON posts(text_hash)")
+    conn.execute("CREATE INDEX IF NOT EXISTS posts_canonical_url ON posts(canonical_url)")
     conn.execute("CREATE INDEX IF NOT EXISTS posts_source_id ON posts(source_id)")
     conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS posts_source_msg ON posts(source_id, msg_id) "
                  "WHERE source_id IS NOT NULL")
@@ -452,17 +465,39 @@ def set_last_msg_id(conn, channel_id, msg_id):
     conn.commit()
 
 
+def _resolve_canonical(explicit, link):
+    """Явно переданный canonical_url нормализуем (не-URL значение как есть); иначе — из link."""
+    if explicit:
+        text = str(explicit).strip()
+        return normalize_url(text) or text
+    return normalize_url(link or "")
+
+
+def _post_item_parts(entry):
+    """(post, text_hash[, canonical_url]) или просто post → (post, text_hash, явный canonical)."""
+    if isinstance(entry, (tuple, list)):
+        post = entry[0] if entry else None
+        text_hash = entry[1] if len(entry) > 1 else ""
+        explicit = entry[2] if len(entry) > 2 else None
+    else:
+        post, text_hash, explicit = entry, "", None
+    if not explicit:
+        explicit = getattr(post, "canonical_url", None) or getattr(post, "canonical", None)
+    return post, text_hash, explicit
+
+
 def add_posts(conn, items):
     """items: [(post, text_hash), …] одной транзакцией. Возвращает число новых; повторы не считаются.
 
-    Старый Telegram API сохранён полностью; новые записи дополнительно получают source_id
-    соответствующего зеркального Telegram-источника.
+    Третий элемент кортежа или атрибут ``post.canonical_url`` необязателен: иначе
+    canonical_url вычисляется из ``post.link``. Старый Telegram API сохранён полностью;
+    новые записи дополнительно получают source_id соответствующего Telegram-источника.
     """
-    items = list(items)
+    items = [_post_item_parts(entry) for entry in items]
     if not items:
         return 0
     source_data = {}
-    for channel_id in {p.channel_id for p, _ in items}:
+    for channel_id in {p.channel_id for p, _, _ in items}:
         channel = conn.execute("SELECT * FROM channels WHERE id=?", (channel_id,)).fetchone()
         if channel is not None:
             source = conn.execute("SELECT id, category FROM sources WHERE kind='telegram' AND external_id=?",
@@ -473,13 +508,14 @@ def add_posts(conn, items):
     rows = [
         (p.channel_id, p.msg_id, p.date, p.text, int(p.has_media), p.media_type, p.fwd_from, p.link,
          h, source_data.get(p.channel_id, (None, DEFAULT_CATEGORY))[0],
-         source_data.get(p.channel_id, (None, DEFAULT_CATEGORY))[1], now())
-        for p, h in items
+         source_data.get(p.channel_id, (None, DEFAULT_CATEGORY))[1],
+         _resolve_canonical(explicit, p.link), now())
+        for p, h, explicit in items
     ]
     before = conn.total_changes
     conn.executemany(
         "INSERT OR IGNORE INTO posts (channel_id, msg_id, date, text, has_media, media_type, fwd_from, link, "
-        "text_hash, source_id, category, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+        "text_hash, source_id, category, canonical_url, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
     inserted = conn.total_changes - before
     conn.commit()
     return inserted
@@ -552,6 +588,7 @@ def _source_post_row(item, source, source_id, channel_id=None):
                 "text": values[2] if len(values) > 2 else "",
                 "link": values[3] if len(values) > 3 else "",
                 "text_hash": values[4] if len(values) > 4 else "",
+                "canonical_url": values[5] if len(values) > 5 else "",
             }
     link = _item_value(item, "link", "url", default="") or ""
     text = _item_value(item, "text", default=None)
@@ -567,7 +604,8 @@ def _source_post_row(item, source, source_id, channel_id=None):
         str(_item_value(item, "media_type", default="") or ""),
         str(_item_value(item, "fwd_from", default="") or ""), str(link),
         str(_item_value(item, "text_hash", "hash", default=hash_override) or hash_override or ""), source_id,
-        str(_item_value(item, "category", default=None) or source["category"] or DEFAULT_CATEGORY), now(),
+        str(_item_value(item, "category", default=None) or source["category"] or DEFAULT_CATEGORY),
+        _resolve_canonical(_item_value(item, "canonical_url", "canonical", default=None), link), now(),
     )
 
 
@@ -597,18 +635,38 @@ def add_source_posts(conn, source_id, items):
     before = conn.total_changes
     conn.executemany(
         "INSERT OR IGNORE INTO posts (channel_id, msg_id, date, text, has_media, media_type, fwd_from, link, "
-        "text_hash, source_id, category, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+        "text_hash, source_id, category, canonical_url, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
     inserted = conn.total_changes - before
     conn.commit()
     return inserted
 
 
-def duplicate_of(conn, text_hash):
-    """Уже виденный такой же текст (репост в другом канале) или None."""
-    if not text_hash:
+def duplicate_of(conn, text_hash, since=None, canonical_url=""):
+    """Уже виденный дубль за окно since (если задано) или None.
+
+    Дубль — совпадение по text_hash или (если передан canonical_url) по нему.
+    canonical_url нормализуем перед поиском; значение как есть тоже учитываем,
+    чтобы совпадение не зависело от того, в каком виде его передали.
+    """
+    clauses, args = [], []
+    if text_hash:
+        clauses.append("text_hash=?")
+        args.append(text_hash)
+    if canonical_url:
+        values = []
+        for value in (normalize_url(canonical_url), str(canonical_url).strip()):
+            if value and value not in values:
+                values.append(value)
+        if values:
+            clauses.append(f"canonical_url IN ({','.join('?' for _ in values)})")
+            args.extend(values)
+    if not clauses:
         return None
-    return conn.execute("SELECT channel_id, msg_id FROM posts WHERE text_hash=? LIMIT 1",
-                        (text_hash,)).fetchone()
+    sql = "SELECT channel_id, msg_id FROM posts WHERE (" + " OR ".join(clauses) + ")"
+    if since is not None:
+        sql += " AND date >= ?"
+        args.append(since)
+    return conn.execute(sql + " LIMIT 1", args).fetchone()
 
 
 # Во всех читателях постов используем LEFT JOIN: старые записи с одним channel_id и
@@ -616,7 +674,7 @@ def duplicate_of(conn, text_hash):
 # «Общее» у поста, но явная индивидуальная категория поста остаётся сильнее.
 _POST_COLUMNS = """
     p.id, p.channel_id, p.msg_id, p.date, p.text, p.has_media, p.media_type,
-    p.fwd_from, p.link, p.text_hash, p.source_id, p.created_at
+    p.fwd_from, p.link, p.text_hash, p.source_id, p.canonical_url, p.created_at
 """
 _POST_SOURCE_COLUMNS = """
     COALESCE(s.title, c.title) AS channel_title,

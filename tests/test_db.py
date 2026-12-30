@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+import sqlite3
 import tempfile
 import unittest
 from itertools import count
@@ -38,6 +39,64 @@ class DbTests(unittest.TestCase):
         self.assertEqual(db.add_posts(self.conn, []), 0)
         self.assertEqual(db.duplicate_of(self.conn, "h2")["msg_id"], 2)
         self.assertIsNone(db.duplicate_of(self.conn, ""))       # без текста — не дубликат
+
+    def test_canonical_url_column_and_index_exist(self):
+        cols = {r["name"]: r for r in self.conn.execute("PRAGMA table_info(posts)")}
+        self.assertIn("canonical_url", cols)
+        self.assertEqual(cols["canonical_url"]["type"], "TEXT")
+        self.assertEqual(cols["canonical_url"]["notnull"], 1)
+        self.assertIsNotNone(self.conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='index' AND name='posts_canonical_url'").fetchone())
+
+    def test_canonical_url_saved_from_link_and_explicit(self):
+        p = Post(channel_id=-1001, msg_id=1, date=1000, text="x",
+                 link="https://www.Example.com/Post/?utm_source=tg&id=7#frag")
+        db.add_posts(self.conn, [(p, "h")])
+        row = self.conn.execute("SELECT canonical_url FROM posts WHERE msg_id=1").fetchone()
+        self.assertEqual(row["canonical_url"], "https://example.com/Post?id=7")
+
+        source_id = db.upsert_source(self.conn, "rss", "https://example.test/feed", "RSS")
+        db.add_source_posts(self.conn, source_id, [
+            {"external_id": "e1", "date": 1000, "text": "y", "link": "https://m.example.com/a/?fbclid=z"},
+            {"external_id": "e2", "date": 1000, "text": "z", "link": "https://example.com/b",
+             "canonical_url": "https://EXAMPLE.com/a/?gclid=q"},
+        ])
+        rows = self.conn.execute("SELECT canonical_url FROM posts WHERE source_id=? ORDER BY msg_id",
+                                 (source_id,)).fetchall()
+        # второй canonical совпал с нормализованным первым — явный тоже нормализуется
+        self.assertEqual([r[0] for r in rows], ["https://example.com/a", "https://example.com/a"])
+
+        # add_posts: явный canonical третьим элементом кортежа берётся вместо link-вычисленного
+        p2 = Post(channel_id=-1001, msg_id=2, date=1000, text="y", link="https://example.com/other")
+        db.add_posts(self.conn, [(p2, "h2", "https://example.com/explicit/?ref=x")])
+        row = self.conn.execute("SELECT canonical_url FROM posts WHERE msg_id=2").fetchone()
+        self.assertEqual(row["canonical_url"], "https://example.com/explicit")
+
+    def test_duplicate_of_window_and_canonical(self):
+        now_ts = db.now()
+        old = Post(channel_id=-1001, msg_id=1, date=now_ts - 30 * 86400, text="старый",
+                   link="https://example.com/old?utm_source=x")
+        fresh = Post(channel_id=-1001, msg_id=2, date=now_ts - 86400, text="свежий",
+                     link="https://www.example.com/new/?id=1")
+        db.add_posts(self.conn, [(old, "h-old"), (fresh, "h-new")])
+        since_14d = now_ts - 14 * 86400
+
+        self.assertIsNotNone(db.duplicate_of(self.conn, "h-old"))                      # без окна — как раньше
+        self.assertIsNone(db.duplicate_of(self.conn, "h-old", since=since_14d))        # старый вне окна
+        self.assertIsNotNone(db.duplicate_of(self.conn, "h-new", since=since_14d))     # свежий — дубль
+        self.assertIsNone(db.duplicate_of(self.conn, "", since=since_14d))             # пустые ключи — не дубликат
+
+        canon_new = "https://example.com/new?id=1"
+        found = db.duplicate_of(self.conn, "other-hash", since=since_14d, canonical_url=canon_new)
+        self.assertEqual(found["msg_id"], 2)
+        # сырой URL с трекингом тоже находится через нормализацию внутри duplicate_of
+        found = db.duplicate_of(self.conn, "", since=since_14d,
+                                canonical_url="https://www.example.com/new/?id=1&utm_campaign=z")
+        self.assertEqual(found["msg_id"], 2)
+        # канонический старого поста вне окна — не дубль
+        self.assertIsNone(db.duplicate_of(self.conn, "", since=since_14d,
+                                          canonical_url="https://example.com/old"))
+        self.assertEqual(db.duplicate_of(self.conn, "", canonical_url="https://example.com/old")["msg_id"], 1)
 
     def test_high_water_mark_only_moves_forward(self):
         db.set_last_msg_id(self.conn, -1001, 50)
@@ -95,6 +154,44 @@ class DbTests(unittest.TestCase):
         cur = db.current_profile(self.conn)
         self.assertEqual((cur["version"], cur["interest"], cur["include_kw"], cur["exclude_kw"], cur["threshold"]),
                          (2, "Профиль 2", [], [], 7))
+
+
+class CanonicalMigrationTests(unittest.TestCase):
+    def test_legacy_posts_table_gains_canonical_url_via_alter(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name) / "legacy.db"
+        legacy = sqlite3.connect(path)
+        legacy.executescript("""
+            CREATE TABLE channels (
+                id INTEGER PRIMARY KEY, title TEXT NOT NULL, username TEXT,
+                mode TEXT NOT NULL DEFAULT 'core', last_msg_id INTEGER NOT NULL DEFAULT 0,
+                added_at INTEGER NOT NULL);
+            CREATE TABLE posts (
+                id INTEGER PRIMARY KEY, channel_id INTEGER NOT NULL REFERENCES channels(id),
+                msg_id INTEGER NOT NULL, date INTEGER NOT NULL, text TEXT NOT NULL DEFAULT '',
+                has_media INTEGER NOT NULL DEFAULT 0, media_type TEXT NOT NULL DEFAULT '',
+                fwd_from TEXT NOT NULL DEFAULT '', link TEXT NOT NULL DEFAULT '',
+                text_hash TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL,
+                UNIQUE(channel_id, msg_id));
+        """)
+        legacy.execute("INSERT INTO channels VALUES (-1007, 'Старый', 'old', 'core', 1, 1)")
+        legacy.execute("INSERT INTO posts VALUES (5, -1007, 1, 500, 'пост', 0, '', '', "
+                       "'https://www.example.com/a/?utm_source=x', 'h', 501)")
+        legacy.commit()
+        legacy.close()
+
+        conn = db.connect(path)
+        self.addCleanup(conn.close)
+        row = conn.execute("SELECT id, canonical_url FROM posts WHERE id=5").fetchone()
+        self.assertEqual((row["id"], row["canonical_url"]), (5, "https://example.com/a"))  # дозаполнено из link
+        self.assertIsNotNone(conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='index' AND name='posts_canonical_url'").fetchone())
+        # повторное открытие идемпотентно
+        conn.close()
+        conn = db.connect(path)
+        self.assertEqual(conn.execute("SELECT canonical_url FROM posts WHERE id=5").fetchone()[0],
+                         "https://example.com/a")
 
 
 if __name__ == "__main__":
