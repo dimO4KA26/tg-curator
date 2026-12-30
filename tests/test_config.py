@@ -81,6 +81,28 @@ class ConfigTests(unittest.TestCase):
         with self.assertRaises(config.ConfigError):
             config.load(self.dir / "nope.toml")
 
+    def test_sources_validated(self):
+        with_sources = GOOD + '''
+[sources]
+list = [
+  { kind = "rss", url = "https://habr.com/feed/", title = "Habr", category = "IT", mode = "core" },
+]
+'''
+        self.write(with_sources)
+        st = config.load(self.dir / "config.toml")
+        self.assertEqual(len(st.sources), 1)
+        self.assertEqual((st.sources[0].kind, st.sources[0].url, st.sources[0].mode), ("rss", "https://habr.com/feed/", "core"))
+
+        self.write(with_sources.replace('kind = "rss"', 'kind = "unknown"'))
+        with self.assertRaisesRegex(config.ConfigError, "kind"):
+            config.load(self.dir / "config.toml")
+        self.write(with_sources.replace('mode = "core"', 'mode = "loud"'))
+        with self.assertRaisesRegex(config.ConfigError, "mode"):
+            config.load(self.dir / "config.toml")
+        self.write(with_sources.replace('url = "https://habr.com/feed/"', 'url = ""'))
+        with self.assertRaisesRegex(config.ConfigError, "url"):
+            config.load(self.dir / "config.toml")
+
 
 if __name__ == "__main__":
     unittest.main()

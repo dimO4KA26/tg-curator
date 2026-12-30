@@ -8,6 +8,26 @@ channels = [
   # { id = "@username", mode = "core" },
 ]
 
+# Универсальные (не-Telegram) источники: RSS/Atom для блогов, Habr, YouTube, Product Hunt,
+# Lobste.rs, arXiv, Nitter/X. kind — из supported-kindов источника (rss, hn, github, …);
+# url — адрес фида; mode: core — каждый пост в оценку, peripheral — только после предфильтра,
+# muted — не читаем. Добавленные источники не перетирают сохранённый cursor (ETag/If-Modified-Since).
+[sources]
+list = [
+  # Habr: общий RSS-фид с задачами и сториями.
+  # { kind = "rss", url = "https://habr.com/feed/", title = "Habr", category = "IT", mode = "core" },
+  # YouTube: RSS канала (feeds/videos.xml) с media:description.
+  # { kind = "rss", url = "https://www.youtube.com/feeds/videos.xml?channel_id=UC...", title = "YouTube", category = "Видео", mode = "peripheral" },
+  # Lobste.rs: Atom-фид сообщества.
+  # { kind = "rss", url = "https://lobste.rs/rss", title = "Lobste.rs", category = "IT", mode = "core" },
+  # Product Hunt: Atom-фид избранных.
+  # { kind = "rss", url = "https://www.producthunt.com/feeds/topic/python", title = "Product Hunt", category = "Продукты", mode = "peripheral" },
+  # arXiv: Atom-фид по теме (например, cs.AI).
+  # { kind = "rss", url = "https://rss.arxiv.org/rss/cs.AI", title = "arXiv cs.AI", category = "Наука", mode = "core" },
+  # Nitter/X: RSS-фид аккаунта через Nitter-инстансу.
+  # { kind = "rss", url = "https://nitter.example/user/rss", title = "X: user", category = "Соцсети", mode = "peripheral" },
+]
+
 [collect]
 interval_min = 15             # как часто забирать новые посты
 initial_history_hours = 24    # насколько далеко назад читать при первом запуске
