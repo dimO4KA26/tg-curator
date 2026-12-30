@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 
 from . import config, db, prefilter
 from .model import Post
+from .urlnorm import normalize_url
 
 PAUSE_S = 1.0            # пауза между каналами: не дёргаем Telegram без необходимости
 MAX_TEXT = 4000          # длиннее не храним: для оценки темы хватает начала
@@ -55,6 +56,7 @@ LONG_WAIT_S = 120       # дольше этого места в проходе T
 async def collect(client, st, conn, exclude=None, log=print):
     """Один проход по всем незаглушенным каналам. Возвращает счётчики; ошибка одного канала не мешает остальным."""
     total, seen = Counter(), set()
+    dedup_since = db.now() - 14 * 86400   # дублем считаем только свежий пост: старая шапка не отсекает новый
     for row in db.channels(conn, ("core", "peripheral")):
         cid, mode = row["id"], row["mode"]
         last = db.last_msg_id(conn, cid)
@@ -70,7 +72,8 @@ async def collect(client, st, conn, exclude=None, log=print):
                 h = prefilter.text_hash(post.text) if ok else ""
                 if not ok:
                     dropped[why] += 1
-                elif h in channel_seen or h in seen or db.duplicate_of(conn, h):
+                elif h in channel_seen or h in seen or db.duplicate_of(
+                        conn, h, since=dedup_since, canonical_url=normalize_url(post.link)):
                     dropped["repost"] += 1          # тот же текст уже видели в этом или другом канале
                 else:
                     channel_seen.add(h)

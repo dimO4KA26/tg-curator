@@ -4,13 +4,15 @@ import asyncio
 import os
 import stat
 import tempfile
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from curator import collector, db
+from curator import collector, db, prefilter
+from curator.model import Post
 
 # Относительно текущего времени, чтобы тесты не зависели от даты запуска (окно сборщика — последние 24 ч)
 NOW = datetime.now(timezone.utc).replace(microsecond=0)
@@ -92,6 +94,44 @@ class CollectTests(unittest.TestCase):
         self.assertEqual(self.titles(), ["А", "А", "Б"])
         self.assertEqual((db.last_msg_id(self.conn, A), db.last_msg_id(self.conn, B)), (4, 3))
         self.assertNotIn(OFF, dict(client.calls))                        # заглушенный канал не читаем
+
+    def _seed_lookalike(self, days_ago):
+        """Пост с тем же текстом LONG в канале A давностью days_ago дней — в базе до сбора."""
+        seed = Post(channel_id=A, msg_id=99, date=int(NOW.timestamp()) - days_ago * 86400,
+                    text=LONG, link="https://t.me/a/99")
+        db.add_posts(self.conn, [(seed, prefilter.text_hash(LONG))])
+
+    def test_old_lookalike_outside_14_day_window_does_not_block_fresh(self):
+        self._seed_lookalike(days_ago=30)          # та же шапка годовой/месячной давности — не дубль
+        self.feeds = {B: [msg(3, LONG)]}
+        client, total = self.collect()
+        self.assertEqual(total.get("new", 0), 1)
+        self.assertEqual(total.get("repost", 0), 0)
+
+    def test_recent_lookalike_inside_14_day_window_blocks_fresh(self):
+        self._seed_lookalike(days_ago=1)           # свежий такой же текст в базе — репост, как раньше
+        self.feeds = {B: [msg(3, LONG)]}
+        client, total = self.collect()
+        self.assertEqual(total.get("new", 0), 0)
+        self.assertEqual(total.get("repost", 0), 1)
+
+    def test_collect_passes_14_day_window_and_canonical_to_duplicate_of(self):
+        calls = []
+        real_duplicate_of = db.duplicate_of
+
+        def spy(conn, text_hash, since=None, canonical_url=""):
+            calls.append((since, canonical_url))
+            return real_duplicate_of(conn, text_hash, since=since, canonical_url=canonical_url)
+
+        self.feeds = {A: [msg(4, LONG)]}
+        with mock.patch.object(db, "duplicate_of", spy):
+            asyncio.run(collector.collect(FakeClient(self.feeds), self.st, self.conn, None, log=lambda *a: None))
+        self.assertTrue(calls)
+        expected_since = int(time.time()) - 14 * 86400
+        for since, canonical_url in calls:
+            self.assertIsNotNone(since)
+            self.assertLessEqual(abs(since - expected_since), 60)
+            self.assertTrue(canonical_url.startswith("https://t.me/"))
 
     def test_second_run_asks_only_newer(self):
         self.collect()
