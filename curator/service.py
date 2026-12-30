@@ -11,6 +11,29 @@ from zoneinfo import ZoneInfo
 from . import collector, config, db, dialogs, digest, feedback, scorer
 from .bot import Bot
 
+PRUNE_INTERVAL_S = 24 * 60 * 60
+
+
+def maybe_prune(st, conn, log=print, now=None):
+    """Запускает очистку не чаще одного раза в сутки и хранит отметку в meta.
+
+    Отметка ставится и при нулевом результате: на небольшой VM это не даёт делать
+    одинаковый full scan таблицы постов в каждом обороте службы.
+    """
+    timestamp = int(time.time()) if now is None else int(now)
+    raw = db.get_meta(conn, "last_prune_at", 0)
+    try:
+        last_prune_at = int(raw)
+    except (TypeError, ValueError):
+        last_prune_at = 0
+    if last_prune_at and timestamp - last_prune_at < PRUNE_INTERVAL_S:
+        return 0
+    removed = db.prune_old_posts(conn, keep_days=getattr(st, "keep_days", 60), now=timestamp)
+    db.set_meta(conn, "last_prune_at", timestamp)
+    if removed:
+        log(f"автоочистка: удалено старых постов {removed}")
+    return removed
+
 
 def current_slot(now, times):
     """Последнее уже наступившее время выпуска (сегодня или вчера) или None."""
@@ -84,6 +107,7 @@ def run(st, log=print, stop=None):
     while not stop.is_set():
         pause = 20
         try:
+            maybe_prune(st, conn, log=log)
             schedule = dialogs.effective_digest(st, conn)
             if tz is None or zone != schedule["timezone"]:      # расписание можно поменять на странице выбора
                 zone = schedule["timezone"]

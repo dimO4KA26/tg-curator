@@ -7,7 +7,7 @@ import os
 import re
 import time
 
-from . import db, llm
+from . import db, health, llm
 
 SYSTEM = """Ты — личный редактор подборки. Ты получаешь посты из Telegram-каналов, которые читает один конкретный человек, и оцениваешь, насколько каждый пост интересен именно ему.
 
@@ -106,11 +106,18 @@ def parse_items(content, expected_ids):
     return out
 
 
-def ask(st, messages, expected_ids):
-    """Перебирает провайдеров по порядку, пока один не вернёт годные оценки. Ничего не сохраняет.
-    Возвращает (items, info, notes): items — {id: (score, topic, summary)}."""
+def ask(st, messages, expected_ids, conn=None):
+    """Перебирает провайдеров по порядку, пока один не вернёт годные оценки.
+
+    При переданном conn учитывает сохранённые паузы ``source_health``. ``conn=None``
+    оставлен для старого API и изолированных тестов: тогда функция ведёт себя ровно
+    как раньше и ничего не пишет в SQLite.
+    """
     notes = []
     for provider in st.providers:
+        if conn is not None and health.is_cooling_down(conn, "llm", provider.name):
+            notes.append(f"{provider.name}: пауза после предыдущей ошибки")
+            continue
         key = os.environ.get(provider.api_key_env, "").strip()
         if not key:
             notes.append(f"{provider.name}: нет ключа в .env")
@@ -118,9 +125,19 @@ def ask(st, messages, expected_ids):
         try:
             content, usage, model = llm.chat(provider, messages, key, st.request_timeout_s,
                                              {"response_format": {"type": "json_object"}})
+        except llm.LlmError as e:
+            if conn is not None:
+                health.record_failure(conn, "llm", provider.name, status=getattr(e, "status", 0), error=str(e))
+            notes.append(str(e)[:200])
+            continue
+        # Health отражает доступность HTTP-провайдера, а не качество JSON от модели:
+        # любой нормальный ответ снимает старую транспортную паузу.
+        if conn is not None:
+            health.record_success(conn, "llm", provider.name)
+        try:
             items = parse_items(content, expected_ids)
-        except (llm.LlmError, ValueError) as e:
-            notes.append((str(e) if isinstance(e, llm.LlmError) else f"{provider.name}: {e}")[:200])
+        except ValueError as e:
+            notes.append(f"{provider.name}: {e}"[:200])
             continue
         if not items:
             notes.append(f"{provider.name}: модель не вернула ни одной оценки")
@@ -131,7 +148,7 @@ def ask(st, messages, expected_ids):
 
 def score_batch(st, conn, rows, profile):
     """Один батч: оценить и записать в базу. Возвращает (оценено постов, заметки)."""
-    items, info, notes = ask(st, messages_for(st, conn, rows, profile), {r["id"] for r in rows})
+    items, info, notes = ask(st, messages_for(st, conn, rows, profile), {r["id"] for r in rows}, conn=conn)
     if items:
         db.add_scores(conn, [(pid, profile["version"], s, topic, summary, info["model"], info["provider"])
                              for pid, (s, topic, summary) in items.items()])

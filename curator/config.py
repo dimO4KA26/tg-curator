@@ -60,6 +60,7 @@ class Settings:
     vm_key: str
     vm_dir: str
     owner_chat_id: int | None = None
+    keep_days: int = 60
 
 
 def parse_owner_chat_id(raw):
@@ -145,6 +146,7 @@ def load(path=None, env=True):
         collect_interval_min=col.get("interval_min", 15),
         initial_history_hours=col.get("initial_history_hours", 24),
         max_posts_per_run=col.get("max_posts_per_run", 200),
+        keep_days=col.get("keep_days", 60),
         min_chars=pre.get("min_chars", 80),
         exclude_regex=tuple(pre.get("exclude_regex", [])),
         batch_size=llm.get("batch_size", 25),
