@@ -10,12 +10,24 @@ from .. import config, db
 from .devto import collect_devto
 from .github import collect_github
 from .hn import collect_hn
+from .reddit import collect_reddit
 from .rss import collect_rss
+from .tavily import collect_tavily
 
 __all__ = ["ADAPTERS", "sync_sources", "collect_all_sources"]
 
+
+def collect_x(st, conn, source, exclude=None, log=print):
+    """Алиас X/Twitter: тонкая обёртка над RSS-адаптером (Nitter/RSSHub URL).
+
+    В БД источник хранится с kind="x" и своей категорией, а читается как обычный RSS.
+    """
+    return collect_rss(st, conn, source, exclude=exclude, log=log)
+
+
 # kind источника → адаптер-коллектор.
-ADAPTERS = {"rss": collect_rss, "hn": collect_hn, "devto": collect_devto, "github": collect_github}
+ADAPTERS = {"rss": collect_rss, "hn": collect_hn, "devto": collect_devto, "github": collect_github,
+            "tavily": collect_tavily, "reddit": collect_reddit, "x": collect_x}
 
 
 def sync_sources(st, conn, log=print):

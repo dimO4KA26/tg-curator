@@ -10,6 +10,7 @@
 import http.client
 import inspect
 import ipaddress
+import json
 import re
 import socket
 import ssl
@@ -17,7 +18,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-__all__ = ["FetchError", "validate_public_url", "fetch_bytes", "fetch_text"]
+__all__ = ["FetchError", "validate_public_url", "fetch_bytes", "fetch_text",
+           "post_bytes", "post_json"]
 
 DEFAULT_USER_AGENT = "Mozilla/5.0 (compatible; tg-curator/1.0; Python-urllib)"
 DEFAULT_TIMEOUT = 20
@@ -41,23 +43,49 @@ _SECRET_PATTERNS = (
 )
 
 
-def _scrub(text):
-    """Вырезает секреты из текста ошибки: ключи, токены, Authorization, userinfo."""
+def _redact_values(redact, secrets):
+    """Собирает явные значения для замены: ``redact`` и его алиас ``secrets``."""
+    values = []
+    for group in (redact, secrets):
+        if group is None:
+            continue
+        if isinstance(group, str):
+            group = (group,)
+        try:
+            items = list(group)
+        except TypeError:
+            continue
+        for value in items:
+            if isinstance(value, str) and value:
+                values.append(value)
+            elif value is not None and str(value):
+                values.append(str(value))
+    return values
+
+
+def _scrub(text, redact=None, secrets=None):
+    """Вырезает секреты из текста ошибки: явные значения, ключи, токены, Authorization, userinfo."""
     out = str(text)
+    for value in _redact_values(redact, secrets):
+        out = out.replace(value, "<ключ>")
     for pattern, repl in _SECRET_PATTERNS:
         out = pattern.sub(repl, out)
     return out
 
 
 class FetchError(Exception):
-    """Ошибка HTTP-слоя. ``status`` — HTTP-код или 0 для сетевых/локальных ошибок."""
+    """Ошибка HTTP-слоя. ``status`` — HTTP-код или 0 для сетевых/локальных ошибок.
 
-    def __init__(self, message, status=0, retryable=False):
+    ``redact`` (алиас ``secrets``) — список строк, которые заменяются на ``<ключ>``
+    в тексте ошибки: туда передают ключи, чтобы они не попали в логи/health.
+    """
+
+    def __init__(self, message, status=0, retryable=False, redact=None, secrets=None):
         try:
             status = int(status or 0)
         except (TypeError, ValueError):
             status = 0
-        self.message = _scrub(message)
+        self.message = _scrub(message, redact=redact, secrets=secrets)
         self.status = status
         self.retryable = bool(retryable)
         super().__init__(self.message)
@@ -246,21 +274,25 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
     max_redirections = 100   # базовую лимит-логику отключаем: нашим счётчиком рулим сами
     max_repeats = 100
 
-    def __init__(self, resolver=None, allow_hosts=None):
+    def __init__(self, resolver=None, allow_hosts=None, redact=None, secrets=None):
         super().__init__()
         self._resolver = resolver
         self._allow_hosts = allow_hosts
+        self._redact = redact
+        self._secrets = secrets
         self._redirects = 0
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         self._redirects += 1
         if self._redirects > MAX_REDIRECTS:
-            raise FetchError(f"too many redirects (>{MAX_REDIRECTS})", status=code, retryable=False)
+            raise FetchError(f"too many redirects (>{MAX_REDIRECTS})", status=code, retryable=False,
+                             redact=self._redact, secrets=self._secrets)
         try:
             validate_public_url(newurl, resolver=self._resolver)
             _check_allow_hosts(newurl, self._allow_hosts)
         except FetchError as exc:
-            raise FetchError(f"blocked redirect: {exc}", status=exc.status, retryable=False) from None
+            raise FetchError(f"blocked redirect: {exc}", status=exc.status, retryable=False,
+                             redact=self._redact, secrets=self._secrets) from None
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
@@ -283,33 +315,45 @@ def _charset_from_headers(headers):
     return None
 
 
-def _fetch(url, timeout, max_bytes, headers, allow_hosts, resolver):
-    """Ядро fetch_bytes: возвращает (bytes, charset, headers). Все внешние ошибки — FetchError."""
+def _fetch(url, timeout, max_bytes, headers, allow_hosts, resolver,
+           method="GET", data=None, redact=None, secrets=None):
+    """Ядро fetch_bytes/post_bytes: возвращает (bytes, charset, headers). Все внешние ошибки — FetchError."""
     if max_bytes is None:
         max_bytes = DEFAULT_MAX_BYTES
     try:
         max_bytes = int(max_bytes)
     except (TypeError, ValueError):
-        raise FetchError("max_bytes must be an integer") from None
+        raise FetchError("max_bytes must be an integer", redact=redact, secrets=secrets) from None
     if max_bytes < 0:
-        raise FetchError("max_bytes must be non-negative")
+        raise FetchError("max_bytes must be non-negative", redact=redact, secrets=secrets)
 
-    validated = validate_public_url(url, resolver=resolver)
-    _check_allow_hosts(validated, allow_hosts)
+    try:
+        validated = validate_public_url(url, resolver=resolver)
+    except FetchError as exc:
+        raise FetchError(exc.message, status=exc.status, retryable=exc.retryable,
+                         redact=redact, secrets=secrets) from None
+    try:
+        _check_allow_hosts(validated, allow_hosts)
+    except FetchError as exc:
+        raise FetchError(exc.message, status=exc.status, retryable=exc.retryable,
+                         redact=redact, secrets=secrets) from None
 
     req_headers = {}
     if headers:
         try:
             req_headers = dict(headers)
         except (TypeError, ValueError):
-            raise FetchError("headers must be a mapping") from None
+            raise FetchError("headers must be a mapping", redact=redact, secrets=secrets) from None
     if not any(str(k).lower() == "user-agent" for k in req_headers):
         req_headers["User-Agent"] = DEFAULT_USER_AGENT
 
-    request = urllib.request.Request(validated, headers={str(k): str(v) for k, v in req_headers.items()})
+    request = urllib.request.Request(validated, data=data,
+                                     headers={str(k): str(v) for k, v in req_headers.items()},
+                                     method=method)
     # Явный SSL-контекст с проверкой серта — дефолт build_opener, но фиксируем намеренно.
     opener = urllib.request.build_opener(
-        _SafeRedirectHandler(resolver=resolver, allow_hosts=allow_hosts),
+        _SafeRedirectHandler(resolver=resolver, allow_hosts=allow_hosts,
+                             redact=redact, secrets=secrets),
         urllib.request.HTTPSHandler(context=ssl.create_default_context()))
     try:
         with opener.open(request, timeout=timeout) as resp:
@@ -325,7 +369,8 @@ def _fetch(url, timeout, max_bytes, headers, allow_hosts, resolver):
                     try:
                         if int(length) > max_bytes:
                             raise FetchError(f"response exceeds max_bytes ({max_bytes})",
-                                             status=int(status or 0), retryable=False)
+                                             status=int(status or 0), retryable=False,
+                                             redact=redact, secrets=secrets)
                     except (TypeError, ValueError):
                         pass
             body = bytearray()
@@ -338,7 +383,8 @@ def _fetch(url, timeout, max_bytes, headers, allow_hosts, resolver):
                 body.extend(chunk)
                 if len(body) > max_bytes:
                     raise FetchError(f"response exceeds max_bytes ({max_bytes})",
-                                     status=int(status or 0), retryable=False)
+                                     status=int(status or 0), retryable=False,
+                                     redact=redact, secrets=secrets)
             return bytes(body), charset, dict(resp.headers.items())
     except FetchError:
         raise
@@ -348,14 +394,18 @@ def _fetch(url, timeout, max_bytes, headers, allow_hosts, resolver):
         except Exception:
             pass
         raise FetchError(f"HTTP {exc.code}", status=int(exc.code or 0),
-                         retryable=_is_retryable_status(int(exc.code or 0))) from None
+                         retryable=_is_retryable_status(int(exc.code or 0)),
+                         redact=redact, secrets=secrets) from None
     except urllib.error.URLError as exc:
         reason = getattr(exc, "reason", exc)
-        raise FetchError(f"network error: {reason}", status=0, retryable=True) from None
+        raise FetchError(f"network error: {reason}", status=0, retryable=True,
+                         redact=redact, secrets=secrets) from None
     except (TimeoutError, socket.timeout, http.client.HTTPException, ssl.SSLError, OSError) as exc:
-        raise FetchError(f"network error: {exc}", status=0, retryable=True) from None
+        raise FetchError(f"network error: {exc}", status=0, retryable=True,
+                         redact=redact, secrets=secrets) from None
     except ValueError as exc:
-        raise FetchError(f"invalid URL: {exc}", status=0, retryable=False) from None
+        raise FetchError(f"invalid URL: {exc}", status=0, retryable=False,
+                         redact=redact, secrets=secrets) from None
 
 
 def fetch_bytes(url, timeout=20, max_bytes=2_097_152, headers=None, allow_hosts=None, resolver=None,
@@ -384,3 +434,77 @@ def fetch_text(url, timeout=20, max_bytes=2_097_152, headers=None, allow_hosts=N
     if text is None:
         text = body.decode("utf-8", "replace")
     return (text, resp_headers) if with_headers else text
+
+
+def _encode_post_data(data, content_type, headers, redact, secrets):
+    """Тело POST → (bytes|None, доп. заголовки). dict/список — form-urlencoded."""
+    if data is None:
+        return None, {}
+    extra = {}
+    if isinstance(data, bytes):
+        body = data
+    elif isinstance(data, str):
+        body = data.encode("utf-8")
+    elif isinstance(data, dict):
+        body = urllib.parse.urlencode(data, doseq=True).encode("utf-8")
+        extra["Content-Type"] = "application/x-www-form-urlencoded"
+    elif isinstance(data, (list, tuple)):
+        body = urllib.parse.urlencode(list(data), doseq=True).encode("utf-8")
+        extra["Content-Type"] = "application/x-www-form-urlencoded"
+    else:
+        raise FetchError("post data must be bytes, str or mapping", redact=redact, secrets=secrets)
+    if content_type and not any(str(k).lower() == "content-type" for k in (headers or {})):
+        extra["Content-Type"] = str(content_type)
+    return body, extra
+
+
+def post_bytes(url, data=None, timeout=20, max_bytes=2_097_152, headers=None, allow_hosts=None,
+               resolver=None, with_headers=False, redact=None, secrets=None, content_type=None):
+    """POST url → bytes. Те же проверки адреса/редиректов/allow_hosts, что и у GET.
+
+    ``data``: bytes/str — как есть; dict/список пар — form-urlencoded.
+    ``redact`` (алиас ``secrets``) — строки, заменяемые на ``<ключ>`` в тексте FetchError.
+    При ``with_headers=True`` возвращает (bytes, dict заголовков ответа).
+    """
+    body, extra = _encode_post_data(data, content_type, headers, redact, secrets)
+    req_headers = dict(headers) if headers else {}
+    for key, value in extra.items():
+        if not any(str(k).lower() == key.lower() for k in req_headers):
+            req_headers[key] = value
+    resp, _charset, resp_headers = _fetch(url, timeout, max_bytes, req_headers or None,
+                                          allow_hosts, resolver, method="POST", data=body,
+                                          redact=redact, secrets=secrets)
+    return (resp, resp_headers) if with_headers else resp
+
+
+def post_json(url, payload=None, timeout=20, max_bytes=2_097_152, headers=None, allow_hosts=None,
+              resolver=None, with_headers=False, redact=None, secrets=None):
+    """POST url с JSON-телом → разобранный JSON ответа.
+
+    ``payload``: dict/список — json.dumps; None — ``{}``; bytes/str — как есть.
+    ``redact`` (алиас ``secrets``) — строки, заменяемые на ``<ключ>`` в тексте FetchError.
+    При ``with_headers=True`` возвращает (parsed, dict заголовков ответа).
+    """
+    if payload is None:
+        body = b"{}"
+    elif isinstance(payload, bytes):
+        body = payload
+    elif isinstance(payload, str):
+        body = payload.encode("utf-8")
+    elif isinstance(payload, (dict, list)):
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    else:
+        raise FetchError("post payload must be a mapping, list, str or bytes",
+                         redact=redact, secrets=secrets)
+    req_headers = dict(headers) if headers else {}
+    if not any(str(k).lower() == "content-type" for k in req_headers):
+        req_headers["Content-Type"] = "application/json"
+    resp, _charset, resp_headers = _fetch(url, timeout, max_bytes, req_headers,
+                                          allow_hosts, resolver, method="POST", data=body,
+                                          redact=redact, secrets=secrets)
+    try:
+        parsed = json.loads(resp.decode("utf-8", "replace"))
+    except ValueError as exc:
+        parsed_url = urllib.parse.urlsplit(url)
+        raise ValueError(f"ответ не JSON ({parsed_url.netloc}{parsed_url.path}): {exc}") from None
+    return (parsed, resp_headers) if with_headers else parsed

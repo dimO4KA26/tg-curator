@@ -40,6 +40,18 @@ list = [
   # { kind = "github", title = "GitHub: python", category = "IT", mode = "peripheral", config = { mode_github = "repos", query = "language:python", limit = 15, min_stars = 50 } },
   # GitHub: релизы репозитория (строго owner/name; черновики пропускаются). GITHUB_TOKEN в .env поднимает лимиты API.
   # { kind = "github", title = "GitHub: релизы", category = "IT", mode = "core", config = { mode_github = "releases", repo = "psf/requests" } },
+  # Tavily News: новости по запросу (topic по умолчанию "news", days 1–7, max_results до 10).
+  # Бесплатный лимит 1000 запросов/мес: min_interval_min по умолчанию 360 (раз в 6 часов). Ключ — TAVILY_API_KEY в .env.
+  # { kind = "tavily", title = "Tavily: python", category = "Новости", mode = "peripheral", config = { query = "python", topic = "news", days = 1, max_results = 5, min_interval_min = 360 } },
+  # Tavily News: громкие треды X — include_domains ограничивает выдачу доменом x.com.
+  # { kind = "tavily", title = "Tavily: X python", category = "Соцсети", mode = "peripheral", config = { query = "python", topic = "news", days = 1, max_results = 5, include_domains = ["x.com"] } },
+  # Reddit: топ сабреддита через OAuth (sort: top|new|hot, t=day, limit до 25, min_score — порог балла).
+  # Ключи REDDIT_CLIENT_ID / REDDIT_CLIENT_SECRET в .env; без них — тихий пропуск (или RSS при fallback_rss = true).
+  # { kind = "reddit", title = "Reddit: r/python", category = "IT", mode = "peripheral", config = { subreddit = "python", reddit_mode = "oauth", sort = "top", limit = 10, min_score = 50 } },
+  # Reddit: тот же сабреддит через бесплатный RSS (без ключей).
+  # { kind = "reddit", title = "Reddit RSS: r/python", category = "IT", mode = "peripheral", config = { subreddit = "python", reddit_mode = "rss" } },
+  # X/Twitter: RSS-лента аккаунта через Nitter/RSSHub (kind = "x" — тот же RSS, но хранится как X).
+  # { kind = "x", url = "https://nitter.example/user/rss", title = "X: user", category = "Соцсети", mode = "peripheral" },
 ]
 
 [collect]

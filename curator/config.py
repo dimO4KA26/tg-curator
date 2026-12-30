@@ -168,7 +168,7 @@ def load(path=None, env=True):
             raise ConfigError(f"[sources]: kind {kind!r} не из {SOURCE_KINDS}")
         url = str(s.get("url", "")).strip()
         cfg = _source_config(s, kind)
-        if kind == "rss":
+        if kind in ("rss", "x"):
             if not url:
                 raise ConfigError(f"[sources]: у источника {kind!r} нет url")
         elif not url and not cfg:
