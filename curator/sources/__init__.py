@@ -7,30 +7,36 @@
 источника логируется и не роняет проход по остальным.
 """
 from .. import config, db
+from .devto import collect_devto
+from .github import collect_github
+from .hn import collect_hn
 from .rss import collect_rss
 
 __all__ = ["ADAPTERS", "sync_sources", "collect_all_sources"]
 
 # kind источника → адаптер-коллектор.
-ADAPTERS = {"rss": collect_rss}
+ADAPTERS = {"rss": collect_rss, "hn": collect_hn, "devto": collect_devto, "github": collect_github}
 
 
 def sync_sources(st, conn, log=print):
     """Синхронизирует [sources] из config.toml в БД: добавляет новые, не перетирает cursor.
 
     Уже существующие источники не трогаются (особенно cursor с ETag/If-Modified-Since),
-    поэтому повторный запуск безопасен и не требует Telegram-сессии.
+    поэтому повторный запуск безопасен и не требует Telegram-сессии. Внешний id — url,
+    а для источников без url (hn/devto/github живут на config_json) — title.
     """
     added = 0
     for src in getattr(st, "sources", ()):
+        external = src.url or src.title
         existing = conn.execute("SELECT id FROM sources WHERE kind=? AND external_id=?",
-                               (src.kind, src.url)).fetchone()
+                               (src.kind, external)).fetchone()
         if existing is not None:
             continue
         conn.execute(
             "INSERT INTO sources (kind, external_id, title, url, category, mode, cursor, config_json, added_at) "
             "VALUES (?,?,?,?,?,?,?,?,?)",
-            (src.kind, src.url, src.title, src.url, src.category, src.mode, "", "{}", db.now()))
+            (src.kind, external, src.title or external, src.url, src.category, src.mode, "",
+             getattr(src, "config_json", "{}") or "{}", db.now()))
         added += 1
     if added:
         log(f"источников из config.toml добавлено: {added}")

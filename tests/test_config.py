@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+import json
 import os
 import tempfile
 import unittest
@@ -101,6 +102,36 @@ list = [
             config.load(self.dir / "config.toml")
         self.write(with_sources.replace('url = "https://habr.com/feed/"', 'url = ""'))
         with self.assertRaisesRegex(config.ConfigError, "url"):
+            config.load(self.dir / "config.toml")
+
+    def test_non_rss_source_without_url_needs_config(self):
+        # hn/devto/github живут на config_json: url может быть пуст, но без config — ошибка.
+        base = GOOD + '''
+[sources]
+list = [
+  { kind = "hn", title = "HN top", category = "IT", mode = "peripheral", config = { mode_hn = "top", min_score = 50 } },
+]
+'''
+        self.write(base)
+        st = config.load(self.dir / "config.toml")
+        self.assertEqual((st.sources[0].kind, st.sources[0].url, st.sources[0].title, st.sources[0].mode),
+                         ("hn", "", "HN top", "peripheral"))
+        self.assertEqual(json.loads(st.sources[0].config_json)["min_score"], 50)
+
+        self.write(base.replace('config = { mode_hn = "top", min_score = 50 }', ''))
+        with self.assertRaisesRegex(config.ConfigError, "config"):
+            config.load(self.dir / "config.toml")
+
+        # config принимается и как JSON-строка.
+        self.write(base.replace('config = { mode_hn = "top", min_score = 50 }',
+                                'config_json = \'{\"query\": \"rust\"}\''))
+        st = config.load(self.dir / "config.toml")
+        self.assertEqual(json.loads(st.sources[0].config_json)["query"], "rust")
+
+        # Битая JSON-строка — ошибка настройки.
+        self.write(base.replace('config = { mode_hn = "top", min_score = 50 }',
+                                'config_json = "{broken"'))
+        with self.assertRaisesRegex(config.ConfigError, "config"):
             config.load(self.dir / "config.toml")
 
 
