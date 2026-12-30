@@ -6,7 +6,7 @@
 или первый закреплённый в meta chat_id; чужие обновления молча игнорируются."""
 from html import escape
 
-from . import db
+from . import db, digest
 from .bot import BotError
 from .digest import (REASON_TEXT_BY_CODE, TEXT_REASON_CODE, categories_keyboard,
                      categories_text, category_callback, keyboard)
@@ -266,6 +266,40 @@ def _edit_keyboard(bot, chat_id, message_id, post_id, label, reason=""):
         pass
 
 
+MORE_EMPTY_TEXT = "Больше нет"
+
+
+def _hide_more_button(conn, bot, chat_id, message_id):
+    """Снимает кнопку «ещё» с исходного сообщения (но не с карточки поста)."""
+    if not chat_id or not message_id:
+        return
+    if db.find_post_by_message_id(conn, message_id) is not None:
+        return                                    # сообщение карточки: там кнопки 👍/👎, не трогаем
+    try:
+        bot.call("editMessageReplyMarkup", {"chat_id": chat_id, "message_id": message_id,
+                                            "reply_markup": {"inline_keyboard": []}})
+    except BotError:
+        pass
+
+
+def _handle_more_callback(st, conn, bot, callback, msg, msg_chat, frm, limit):
+    chat_id = msg_chat.get("id", frm.get("id"))
+    message_id = msg.get("message_id")
+    cards = digest.more_candidates(conn, st, limit=limit)
+    if not cards:
+        bot.call("answerCallbackQuery", {"callback_query_id": callback.get("id", ""),
+                                         "text": MORE_EMPTY_TEXT})
+        _hide_more_button(conn, bot, chat_id, message_id)
+        return
+    bot.call("answerCallbackQuery", {"callback_query_id": callback.get("id", ""),
+                                     "text": digest.MORE_BUTTON_TEXT})
+    _hide_more_button(conn, bot, chat_id, message_id)
+    sent, _digest_id = digest.send_next(st, conn, bot, chat_id, limit=limit, cards=cards)
+    if sent and digest.has_more_candidates(conn, st):
+        bot.call("sendMessage", {"chat_id": chat_id, "text": digest.MORE_TEXT,
+                                 "reply_markup": digest.more_keyboard()})
+
+
 def on_callback(st, conn, bot, callback):
     owner = owner_id(st, conn)
     if owner is None:
@@ -281,6 +315,13 @@ def on_callback(st, conn, bot, callback):
         if found:
             _show_category(st, conn, bot, callback, category, label, msg_chat.get("id", frm.get("id")))
         return                                     # просмотр вкладки не пишет digest_items/labels
+    if data == "more:10" or data.startswith("more:"):
+        parts = data.split(":")
+        if len(parts) != 2 or (parts[1] and not parts[1].isdigit()):
+            return
+        limit = int(parts[1]) if parts[1] else digest.MORE_BATCH_SIZE
+        _handle_more_callback(st, conn, bot, callback, msg, msg_chat, frm, limit)
+        return
     if data.startswith("r:"):
         parts = data.split(":")
         if len(parts) != 3 or not parts[1].isdigit():

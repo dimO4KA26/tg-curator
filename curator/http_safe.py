@@ -21,7 +21,12 @@ import urllib.request
 __all__ = ["FetchError", "validate_public_url", "fetch_bytes", "fetch_text",
            "post_bytes", "post_json"]
 
-DEFAULT_USER_AGENT = "Mozilla/5.0 (compatible; tg-curator/1.0; Python-urllib)"
+# Браузерно-совместимый UA с именованием приложения: часть сервисов (dev.to)
+# отдаёт 403 на дефолтный Python-urllib. Свой User-Agent вызывающего (например,
+# обязательный для Reddit OAuth) этот дефолт не перезаписывает — см. _fetch.
+DEFAULT_USER_AGENT = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                      "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36 tg-curator/1.0")
+BROWSER_USER_AGENT = DEFAULT_USER_AGENT
 DEFAULT_TIMEOUT = 20
 DEFAULT_MAX_BYTES = 2_097_152
 MAX_REDIRECTS = 5

@@ -135,6 +135,113 @@ class SendTests(unittest.TestCase):
         self.assertIn("ничего не набралось", self.sent_texts(bot)[0])
 
 
+class MoreButtonTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.conn = db.connect(Path(tmp.name) / "curator.db")
+        self.addCleanup(self.conn.close)
+        # max_items=2 имитирует топ-20 в миниатюре: в базе остаётся ещё 23 кандидата.
+        self.st = type("St", (), {"lookback_hours": 24, "max_items": 2, "max_items_per_topic": 6,
+                                  "borderline_items": 0})()
+        db.set_meta(self.conn, "chat_id", ME)
+        db.upsert_channel(self.conn, -1001, title="Канал", username="a")
+        db.add_profile(self.conn, "Профиль", threshold=6, origin="initial")
+        base_ts = db.now()
+        posts = [(Post(channel_id=-1001, msg_id=i, date=base_ts - 60 * i,
+                       text=f"Пост номер {i} уникально{i}"), "") for i in range(1, 26)]
+        db.add_posts(self.conn, posts)
+        ids = {i: self.conn.execute("SELECT id FROM posts WHERE msg_id=?", (i,)).fetchone()[0]
+               for i in range(1, 26)}
+        db.add_scores(self.conn, [(ids[i], 1, max(6, 11 - i), f"T{i}", f"Сводка {i} альфа{i} бета{i}",
+                                   "m", "p") for i in range(1, 26)])
+        patcher = mock.patch.object(digest.time, "sleep")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _post_texts(self, bot):
+        return [p["text"] for m, p in bot.calls if m == "sendMessage" and "Сводка" in p.get("text", "")]
+
+    def _more_buttons(self, bot):
+        found = []
+        for _method, payload in bot.calls:
+            markup = payload.get("reply_markup") or {}
+            for line in markup.get("inline_keyboard", []) or []:
+                for button in line:
+                    if button.get("callback_data") == "more:10":
+                        found.append(button)
+        return found
+
+    def _tap_more(self, bot, msg_id=999, cq="m1", uid=ME, chat=ME):
+        feedback.on_update(self.st, self.conn, bot, {"callback_query": {
+            "id": cq, "data": "more:10", "from": {"id": uid},
+            "message": {"message_id": msg_id, "chat": {"id": chat}}}})
+
+    def _shown_count(self, digest_id):
+        return self.conn.execute("SELECT count(*) FROM digest_items WHERE digest_id=?",
+                                 (digest_id,)).fetchone()[0]
+
+    def test_more_button_paginates_without_repeats_until_empty(self):
+        bot = FakeBot()
+        digest_id, main, borderline = digest.send(self.st, self.conn, bot, "UTC", log=lambda line: None)
+        self.assertEqual((main, borderline), (2, 0))
+        self.assertEqual(self._more_buttons(bot), [{"text": "Показать ещё 10", "callback_data": "more:10"}])
+        self.assertEqual(self._shown_count(digest_id), 2)
+        seen = self._post_texts(bot)
+
+        bot1 = FakeBot()
+        self._tap_more(bot1, msg_id=900)
+        texts1 = self._post_texts(bot1)
+        self.assertEqual(len(texts1), 10)
+        self.assertIn("Сводка 3 ", texts1[0])
+        self.assertIn("Сводка 12 ", texts1[-1])
+        self.assertTrue(set(texts1).isdisjoint(seen))
+        seen += texts1
+        self.assertEqual(self._shown_count(digest_id), 12)
+        self.assertEqual(self.conn.execute("SELECT count(*) FROM digests").fetchone()[0], 1)
+        self.assertEqual(len(self._more_buttons(bot1)), 1)      # ещё остались — кнопка снова внизу
+
+        bot2 = FakeBot()
+        self._tap_more(bot2, msg_id=901, cq="m2")
+        texts2 = self._post_texts(bot2)
+        self.assertEqual(len(texts2), 10)
+        self.assertTrue(set(texts2).isdisjoint(seen))
+        seen += texts2
+        self.assertEqual(self._shown_count(digest_id), 22)
+
+        bot3 = FakeBot()
+        self._tap_more(bot3, msg_id=902, cq="m3")
+        texts3 = self._post_texts(bot3)
+        self.assertEqual(len(texts3), 3)
+        self.assertTrue(set(texts3).isdisjoint(seen))
+        self.assertEqual(self._shown_count(digest_id), 25)
+        self.assertEqual(self._more_buttons(bot3), [])          # остаток кончился — кнопки больше нет
+
+        bot4 = FakeBot()
+        self._tap_more(bot4, msg_id=903, cq="m4")
+        self.assertEqual(self._post_texts(bot4), [])
+        answers = [p for m, p in bot4.calls if m == "answerCallbackQuery"]
+        self.assertEqual(answers[0]["text"], "Больше нет")
+
+    def test_no_more_button_when_everything_already_shown(self):
+        self.st.max_items = 100
+        self.st.max_items_per_topic = 100
+        self.st.max_items_per_source = 100
+        bot = FakeBot()
+        _digest_id, main, _borderline = digest.send(self.st, self.conn, bot, "UTC", log=lambda line: None)
+        self.assertEqual(main, 25)
+        self.assertEqual(self._more_buttons(bot), [])
+
+    def test_foreign_more_callback_is_fully_ignored(self):
+        digest.send(self.st, self.conn, FakeBot(), "UTC", log=lambda line: None)
+        before = self.conn.execute("SELECT count(*) FROM digest_items").fetchone()[0]
+        bot = FakeBot()
+        self._tap_more(bot, uid=999)
+        self._tap_more(bot, chat=999, cq="m2")
+        self.assertEqual(bot.calls, [])
+        self.assertEqual(self.conn.execute("SELECT count(*) FROM digest_items").fetchone()[0], before)
+
+
 class FeedbackTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()

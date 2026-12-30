@@ -193,10 +193,17 @@ class FetchTests(unittest.TestCase):
     def test_default_and_custom_user_agent(self):
         ua = fetch_text(self.base + "/echo-ua", resolver=public_resolver)
         self.assertIn("tg-curator", ua)
-        self.assertFalse(ua.startswith("Python-urllib"))
+        self.assertTrue(ua.startswith("Mozilla/5.0"))
+        self.assertNotIn("Python-urllib", ua)
+        self.assertNotIn("Python", ua)
         ua = fetch_text(self.base + "/echo-ua", resolver=public_resolver,
                         headers={"User-Agent": "custom-agent/2"})
         self.assertEqual(ua, "custom-agent/2")
+        # Свой UA вызывающего (как обязательный Reddit) дефолт не перезаписывает —
+        # в том числе в нижнем регистре ключа.
+        ua = fetch_text(self.base + "/echo-ua", resolver=public_resolver,
+                        headers={"user-agent": "reddit-oauth-agent/3"})
+        self.assertEqual(ua, "reddit-oauth-agent/3")
 
     def test_status_mapping(self):
         for path, retryable in (("/404", False), ("/403", False), ("/408", True),

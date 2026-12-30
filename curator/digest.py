@@ -282,6 +282,20 @@ def keyboard(post_id, label=0, reason=""):
     return {"inline_keyboard": rows}
 
 
+MORE_BATCH_SIZE = 10
+MORE_CALLBACK_DATA = "more:10"
+MORE_BUTTON_TEXT = "Показать ещё 10"
+MORE_TEXT = "Ещё остались посты, не вошедшие в подборку."
+
+
+def more_keyboard():
+    """Отдельная короткая кнопка в конце выпуска: следующая десятка непоказанных."""
+    return {"inline_keyboard": [[{"text": MORE_BUTTON_TEXT, "callback_data": MORE_CALLBACK_DATA}]]}
+
+
+show_more_keyboard = more_keyboard
+
+
 def _also_entries(row):
     raw = _get(row, "also", None)
     if raw is None:
@@ -412,6 +426,102 @@ def _digest_ids(row):
                 yield post_id
 
 
+def _lookback_hours(st):
+    try:
+        return max(0, int(getattr(st, "lookback_hours", 24)))
+    except (TypeError, ValueError):
+        return 24
+
+
+def _profile_threshold(profile):
+    try:
+        return float(_get(profile, "threshold", 6))
+    except (TypeError, ValueError):
+        return 6.0
+
+
+def has_more_candidates(conn, st, profile=None):
+    """Есть ли ещё непоказанные оценённые посты за lookback (порог — как у кандидатов)."""
+    if profile is None:
+        profile = db.current_profile(conn)
+    if not profile:
+        return False
+    rows = db.candidates(conn, profile, db.now() - _lookback_hours(st) * 3600, limit=1)
+    return bool(rows)
+
+
+has_more = has_more_candidates
+
+
+def more_candidates(conn, st, limit=MORE_BATCH_SIZE, profile=None):
+    """Следующие непоказанные посты для «Показать ещё»: [(row, kind), …].
+
+    Берём лучшие по баллу через db.candidates (он сам исключает уже показанные
+    и размеченные) — ровно до ``limit`` карточек без склейки внутри десятки:
+    пользователь явно попросил следующую десятку. kind — по порогу профиля.
+    """
+    if profile is None:
+        profile = db.current_profile(conn)
+    if not profile:
+        return []
+    try:
+        limit = int(limit)
+    except (TypeError, ValueError):
+        limit = MORE_BATCH_SIZE
+    limit = max(1, min(limit, MORE_BATCH_SIZE))
+    rows = db.candidates(conn, profile, db.now() - _lookback_hours(st) * 3600, limit=limit)
+    threshold = _profile_threshold(profile)
+    return [(row, "main" if _score(row) >= threshold else "borderline") for row in rows]
+
+
+def _latest_digest_id(conn, profile=None):
+    row = conn.execute("SELECT MAX(id) FROM digests").fetchone()
+    if row and row[0] is not None:
+        return int(row[0])
+    try:
+        version = int(_get(profile, "version", 0) or 0)
+    except (TypeError, ValueError):
+        version = 0
+    return db.create_digest(conn, version)
+
+
+def _send_post_cards(conn, bot, base, digest_id, cards, pause_before_first=True):
+    """Карточки по одной, с паузой Bot API; каждую отмечаем в digest_items."""
+    sent = 0
+    for index, (row, kind) in enumerate(cards):
+        if index or pause_before_first:
+            time.sleep(PAUSE_S)
+        message = bot.call("sendMessage", {**base, "text": format_item(row, kind),
+                                           "reply_markup": keyboard(row["id"])})
+        # Ссылки на другие источники тоже считаются показанными, иначе та же
+        # новость вернётся отдельной карточкой в следующем показе.
+        for post_id in _digest_ids(row):
+            db.add_digest_item(conn, digest_id, post_id, kind, message["message_id"])
+        sent += 1
+    return sent
+
+
+def send_next(st, conn, bot, chat_id, limit=MORE_BATCH_SIZE, digest_id=None, cards=None, profile=None):
+    """Отправляет следующую десятку в чат; помечает её в последнем выпуске.
+
+    Возвращает (отправлено, digest_id). cards можно передать готовые
+    (feedback уже посмотрел их, чтобы ответить «больше нет» на пустой остаток).
+    """
+    if cards is None:
+        cards = more_candidates(conn, st, limit=limit, profile=profile)
+    if not cards:
+        return 0, digest_id
+    if digest_id is None:
+        digest_id = _latest_digest_id(conn, profile)
+    base = {"chat_id": chat_id, "parse_mode": "HTML", "disable_web_page_preview": True,
+            "disable_notification": False}
+    sent = _send_post_cards(conn, bot, base, digest_id, cards, pause_before_first=False)
+    return sent, digest_id
+
+
+send_more = send_next
+
+
 def send(st, conn, bot, timezone_name, now=None, test=False, log=print):
     """Собирает выпуск и рассылает: заголовок, затем по сообщению на пост с кнопками.
 
@@ -427,13 +537,9 @@ def send(st, conn, bot, timezone_name, now=None, test=False, log=print):
     bot.call("sendMessage", {**base, "text": header_text(main, borderline, now),
                              "reply_markup": categories_keyboard(conn)})
     digest_id = db.create_digest(conn, profile["version"])
-    for kind, items in (("main", main), ("borderline", borderline)):
-        for row in items:
-            time.sleep(PAUSE_S)
-            sent = bot.call("sendMessage", {**base, "text": format_item(row, kind), "reply_markup": keyboard(row["id"])})
-            # Ссылки на другие источники тоже считаются показанными, иначе при
-            # следующем выпуске тот же новостной повод вернётся отдельной карточкой.
-            for post_id in _digest_ids(row):
-                db.add_digest_item(conn, digest_id, post_id, kind, sent["message_id"])
+    cards = [(row, "main") for row in main] + [(row, "borderline") for row in borderline]
+    _send_post_cards(conn, bot, base, digest_id, cards)
+    if has_more_candidates(conn, st, profile):
+        bot.call("sendMessage", {**base, "text": MORE_TEXT, "reply_markup": more_keyboard()})
     log(f"выпуск №{digest_id}: постов {len(main)}, спорных {len(borderline)}")
     return digest_id, len(main), len(borderline)

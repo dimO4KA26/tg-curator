@@ -72,6 +72,29 @@ class DevtoTests(unittest.TestCase):
                          "Cool article about testing\n\nHow to keep tests fast and honest\n\n"
                          "реакции: 12 · комментарии: 3")
 
+    def test_user_agent_header_is_browser_like_without_python_urllib(self):
+        from curator.http_safe import DEFAULT_USER_AGENT as HTTP_USER_AGENT
+        from curator.sources.devto import USER_AGENT
+        source = self.make_source({"tag": "python"})
+        captured = []
+
+        def fake(url, timeout=20, max_bytes=2_097_152, headers=None, allow_hosts=None,
+                 resolver=None, with_headers=False):
+            captured.append(headers)
+            return json.dumps([article()]).encode()
+
+        with mock.patch("curator.sources._util.fetch_bytes", side_effect=fake):
+            result = collect_devto(self.st, self.conn, source, log=noop)
+        self.assertEqual(result["new"], 1)
+        self.assertEqual(USER_AGENT, HTTP_USER_AGENT)
+        headers = captured[0] or {}
+        ua = headers.get("User-Agent") or headers.get("user-agent") or ""
+        self.assertEqual(ua, USER_AGENT)
+        self.assertTrue(ua.startswith("Mozilla/5.0"))
+        self.assertIn("tg-curator", ua)
+        self.assertNotIn("Python-urllib", ua)
+        self.assertNotIn("Python", ua)
+
     def test_query_mode_url(self):
         source = self.make_source({"query": "sqlite"})
         capture = []

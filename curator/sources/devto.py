@@ -16,13 +16,18 @@
 import urllib.parse
 from collections import Counter
 
+from ..http_safe import DEFAULT_USER_AGENT as _HTTP_DEFAULT_USER_AGENT
 from ._util import (MAX_TEXT, cfg_int, fetch_json, guarded, iso_date, load_config,
                     save_entries)
 from .rss import _clean_html
 
-__all__ = ["collect_devto"]
+__all__ = ["collect_devto", "USER_AGENT", "DEFAULT_USER_AGENT"]
 
 API_URL = "https://dev.to/api/articles"
+# Явно шлём браузерно-совместимый UA из http_safe: без него dev.to отдавал 403
+# на дефолтный Python-urllib. Единый источник с http_safe — расходиться нечему.
+USER_AGENT = _HTTP_DEFAULT_USER_AGENT
+DEFAULT_USER_AGENT = _HTTP_DEFAULT_USER_AGENT
 DEFAULT_LIMIT = 20
 MAX_ITEMS = 30              # жёсткий потолок статей за проход: VM слабая
 DEFAULT_DAYS = 7
@@ -44,7 +49,7 @@ def _entries(cfg):
         url = f"{API_URL}/search?{params}"
     else:
         raise ValueError("devto: нужен tag или query в config_json")
-    data = fetch_json(url)
+    data = fetch_json(url, headers={"User-Agent": USER_AGENT})
     if not isinstance(data, list):
         raise ValueError("devto: ожидался список статей")
     dropped, entries = Counter(), []
