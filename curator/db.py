@@ -370,10 +370,37 @@ def sources(conn, kinds=None, modes=None, category=None):
     return conn.execute(sql + " ORDER BY title COLLATE NOCASE, id", args).fetchall()
 
 
-def categories(conn):
-    """Отсортированные названия категорий, используемых источниками."""
-    return [row[0] for row in conn.execute(
-        "SELECT DISTINCT category FROM sources WHERE category != '' ORDER BY category COLLATE NOCASE").fetchall()]
+def categories(conn, active_only=False):
+    """Отсортированные названия категорий, используемых источниками.
+
+    ``active_only=True`` оставляет только незаглушенные источники: именно их
+    категории показываются во вкладках бота. По умолчанию список остаётся
+    полным, чтобы страница выбора могла редактировать и заглушенные источники.
+    """
+    if active_only:
+        # Для Telegram-зеркала режим канала — источник истины; у обычного
+        # источника channels нет, поэтому используется его собственный mode.
+        sql = ("SELECT DISTINCT s.category FROM sources s "
+               "LEFT JOIN channels c ON s.kind='telegram' AND c.id=CAST(s.external_id AS INTEGER) "
+               "WHERE s.category != '' AND s.mode != 'muted' AND COALESCE(c.mode, s.mode) != 'muted'")
+    else:
+        sql = "SELECT DISTINCT category FROM sources WHERE category != ''"
+    sql += " ORDER BY category COLLATE NOCASE"
+    return [row[0] for row in conn.execute(sql).fetchall()]
+
+
+def active_categories(conn):
+    """Категории только активных источников для клавиатуры бота.
+
+    Категории хранятся в небольшой таблице ``sources``; не сканируем posts
+    при каждом выпуске и каждом нажатии на вкладку.
+    """
+    names = {}
+    for name in categories(conn, active_only=True):
+        clean = str(name or "").strip()
+        if clean:
+            names[clean.casefold()] = clean
+    return sorted(names.values(), key=lambda value: (value.casefold(), value))
 
 
 def set_source_cursor(conn, source_id, cursor):
@@ -406,8 +433,12 @@ def _ensure_telegram_source(conn, channel):
     return conn.execute("SELECT id, category FROM sources WHERE kind='telegram' AND external_id=?", (external_id,)).fetchone()
 
 
-def upsert_channel(conn, tg_id, title=None, username=None, mode=None):
-    """Регистрирует канал, если его ещё нет, и обновляет только переданные поля. Возвращает id канала."""
+def upsert_channel(conn, tg_id, title=None, username=None, mode=None, category=None):
+    """Регистрирует канал, если его ещё нет, и обновляет только переданные поля. Возвращает id канала.
+
+    ``category`` необязателен и относится к техническому Telegram-источнику;
+    старый вызов без него не меняет сохранённую категорию.
+    """
     if mode is not None:
         _validate_mode(mode)
     conn.execute("INSERT INTO channels (id, title, added_at) VALUES (?, ?, ?) "
@@ -426,6 +457,9 @@ def upsert_channel(conn, tg_id, title=None, username=None, mode=None):
         conn.execute(f"UPDATE channels SET {', '.join(sets)} WHERE id=?", [*args, tg_id])
     channel = conn.execute("SELECT * FROM channels WHERE id=?", (tg_id,)).fetchone()
     _ensure_telegram_source(conn, channel)
+    if category is not None:
+        conn.execute("UPDATE sources SET category=? WHERE kind='telegram' AND external_id=?",
+                     (str(category or DEFAULT_CATEGORY).strip() or DEFAULT_CATEGORY, str(tg_id)))
     conn.commit()
     return tg_id
 
@@ -779,16 +813,51 @@ def bump_usage(conn, provider, prompt_tokens, completion_tokens):
     return usage
 
 
-def candidates(conn, profile, since, low=None):
-    """Оценённые в текущей версии профиля посты не старше since, ещё не показанные и без метки.
-    low — нижняя граница балла (по умолчанию на 2 ниже порога: чтобы было из чего взять «не уверен»)."""
-    return conn.execute(
-        "SELECT p.id, p.text, p.link, p.date, sc.score, sc.topic, sc.summary, " + _POST_SOURCE_COLUMNS +
-        " FROM scores sc JOIN posts p ON p.id = sc.post_id " + _POST_SOURCE_JOINS +
-        " WHERE sc.profile_version = ? AND p.date >= ? AND sc.score >= ? "
-        "AND p.id NOT IN (SELECT post_id FROM digest_items) AND p.id NOT IN (SELECT post_id FROM labels) "
-        "ORDER BY sc.score DESC, p.date DESC",
-        (profile["version"], since, profile["threshold"] - 2 if low is None else low)).fetchall()
+_POST_CATEGORY_SQL = "COALESCE(NULLIF(p.category, 'Общее'), s.category, p.category, 'Общее')"
+
+
+def candidates(conn, profile, since, low=None, category=None, include_shown=False,
+               active_only=False, limit=None):
+    """Оценённые посты текущей версии профиля не старше since.
+
+    По умолчанию сохраняется старое поведение: только ещё непоказанные посты
+    без меток, с нижней границей балла на 2 ниже порога. ``category`` фильтр
+    по эффективной категории, ``include_shown=True`` нужен для просмотра
+    вкладки (включая digest_items и labels), ``active_only=True`` исключает
+    заглушенные источники, а ``limit`` ограничивает число строк.
+    """
+    sql = ("SELECT p.id, p.channel_id, p.source_id, p.text, p.link, p.date, p.canonical_url, "
+           "sc.score, sc.topic, sc.summary, " + _POST_SOURCE_COLUMNS +
+           " FROM scores sc JOIN posts p ON p.id = sc.post_id " + _POST_SOURCE_JOINS +
+           " WHERE sc.profile_version = ? AND p.date >= ? AND sc.score >= ?")
+    args = [profile["version"], since, profile["threshold"] - 2 if low is None else low]
+    if not include_shown:
+        sql += " AND p.id NOT IN (SELECT post_id FROM digest_items) AND p.id NOT IN (SELECT post_id FROM labels)"
+    if active_only:
+        sql += " AND COALESCE(s.mode, 'core') != 'muted' AND COALESCE(c.mode, 'core') != 'muted'"
+    if category is not None:
+        sql += " AND TRIM(" + _POST_CATEGORY_SQL + ") = TRIM(?)"
+        args.append(category)
+    sql += " ORDER BY sc.score DESC, p.date DESC"
+    if limit is not None:
+        sql += " LIMIT ?"
+        args.append(max(0, int(limit)))
+    return conn.execute(sql, args).fetchall()
+
+
+def tab_candidates(conn, profile, since, category=None, limit=10):
+    """Оценённые свежие посты для просмотра вкладки, включая уже показанные.
+
+    В отличие от обычного ``candidates`` это чтение не исключает ``digest_items``
+    и метки: вкладка — просмотр архива за окно, а не следующий выпуск.
+    ``category=None`` означает вкладку «Всё»; заглушенные источники не показываются.
+    """
+    if profile is None:
+        row = conn.execute("SELECT MAX(profile_version) FROM scores").fetchone()
+        version = row[0] if row and row[0] is not None else -1
+        profile = {"version": version, "threshold": 0}
+    return candidates(conn, profile, since, low=0, category=category,
+                      include_shown=True, active_only=True, limit=limit)
 
 
 def prune_old_posts(conn, keep_days=60, now=None):

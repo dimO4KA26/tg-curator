@@ -75,6 +75,7 @@ class Settings:
     vm_dir: str
     owner_chat_id: int | None = None
     keep_days: int = 60
+    max_items_per_source: int = 5
 
 
 def parse_owner_chat_id(raw):
@@ -221,6 +222,7 @@ def load(path=None, env=True):
         lookback_hours=dig.get("lookback_hours", 24),
         max_items=dig.get("max_items", 20),
         max_items_per_topic=dig.get("max_items_per_topic", 6),
+        max_items_per_source=dig.get("max_items_per_source", 5),
         borderline_items=dig.get("borderline_items", 3),
         fewshot_per_side=fb.get("fewshot_per_side", 5),
         profile={"interest": prof.get("interest", "").strip(),

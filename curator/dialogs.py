@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""Список каналов пользователя для страницы выбора и сохранение выбора.
+"""Список каналов и универсальных источников для страницы выбора и сохранение выбора.
 
 Протокол по stdin/stdout, как у входа: запрос в stdin, событие в stdout. Секретов здесь нет —
 только названия каналов и настройки. --selftest отдаёт выдуманный список и ничего не пишет."""
@@ -20,6 +20,7 @@ FAKE = [
     {"id": -1000000000002, "title": "Закрытый канал", "username": "", "last": None},
 ]
 DIGEST_KEYS = ("times", "timezone")
+SOURCE_FIELDS = ("id", "kind", "title", "url", "category", "mode")
 
 
 def emit(event, **data):
@@ -40,16 +41,111 @@ async def list_channels(client):
     return sorted(items, key=lambda x: x["title"].casefold())
 
 
+def _category(value):
+    return str(value or db.DEFAULT_CATEGORY).strip() or db.DEFAULT_CATEGORY
+
+
+def source_listing(conn):
+    """Не-Telegram источники в формате, удобном для JSON страницы pick."""
+    rows = conn.execute(
+        "SELECT id, kind, title, url, category, mode FROM sources "
+        "WHERE kind != 'telegram' ORDER BY title COLLATE NOCASE, id").fetchall()
+    return [{key: row[key] for key in SOURCE_FIELDS} for row in rows]
+
+
+def _set_channel_category(conn, channel_id, category):
+    row = conn.execute("SELECT id FROM sources WHERE kind='telegram' AND external_id=?",
+                       (str(channel_id),)).fetchone()
+    if row is None:
+        return False
+    db.set_source_category(conn, row["id"], _category(category))
+    return True
+
+
+def apply_channel_categories(conn, values):
+    """Сохраняет category для каналов, не меняя их выбор и режимы.
+
+    Принимает список ``{'id': …, 'category': …}`` или mapping ``id → category``.
+    Это отдельное поле нужно для обратной совместимости старого ``items``: категории
+    можно редактировать и у снятых с выбора каналов.
+    """
+    if isinstance(values, dict):
+        if "id" in values:
+            values = [values]
+        else:
+            values = [{"id": key, "category": value} for key, value in values.items()]
+    count = 0
+    for item in values or []:
+        if not isinstance(item, dict):
+            continue
+        try:
+            channel_id = int(item["id"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if _set_channel_category(conn, channel_id, item.get("category")):
+            count += 1
+    return count
+
+
+def apply_source_selection(conn, items):
+    """Обновляет category/mode существующих не-Telegram источников.
+
+    Неизвестные id игнорируются (страница могла устареть), а некорректный mode
+    отклоняется до любой записи. Cursor и config_json источника не затрагиваются.
+    """
+    if isinstance(items, dict):
+        if "id" in items:
+            items = [items]
+        else:
+            normalized = []
+            for key, value in items.items():
+                if isinstance(value, dict):
+                    normalized.append({"id": key, **value})
+                else:
+                    normalized.append({"id": key, "category": value})
+            items = normalized
+    prepared = []
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        try:
+            source_id = int(item["id"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        row = conn.execute("SELECT id, kind FROM sources WHERE id=?", (source_id,)).fetchone()
+        if row is None or row["kind"] == "telegram":
+            continue
+        mode = item.get("mode")
+        if mode in (None, ""):
+            mode = None
+        elif mode not in db.MODES:
+            raise ValueError(f"mode должен быть одним из {db.MODES}, а не {mode!r}")
+        category = _category(item["category"]) if "category" in item else None
+        prepared.append((row["id"], mode, category))
+    for source_id, mode, category in prepared:
+        if mode is not None:
+            db.set_source_mode(conn, source_id, mode)
+        if category is not None:
+            db.set_source_category(conn, source_id, category)
+    return len(prepared)
+
+
 def apply_selection(conn, items):
     """Выбранные каналы получают свой mode; тех, кого раньше читали, а теперь сняли, заглушаем,
     чтобы накопленные посты не пропали. Возвращает число выбранных."""
     chosen = {}
+    categories = {}
     for it in items:
         try:
             cid = int(it["id"])
         except (KeyError, TypeError, ValueError):
             continue                                  # запись без нормального id просто игнорируется
-        if it.get("mode") in ("core", "peripheral"):
+        mode = it.get("mode")
+        if mode not in ("core", "peripheral", "muted"):
+            continue
+        if "category" in it:
+            categories[cid] = _category(it.get("category"))
+        if mode in ("core", "peripheral"):
             chosen[cid] = it
     for row in db.channels(conn):
         if row["id"] not in chosen and row["mode"] != "muted":
@@ -57,6 +153,8 @@ def apply_selection(conn, items):
     for cid, it in chosen.items():
         db.upsert_channel(conn, cid, title=(it.get("title") or "").strip() or str(cid),
                           username=(it.get("username") or "").strip(), mode=it["mode"])
+    for cid, category in categories.items():
+        _set_channel_category(conn, cid, category)
     return len(chosen)
 
 
@@ -86,10 +184,29 @@ def check_digest(digest):
 
 
 def save(conn, req):
-    """Применяет то, что передано: выбор каналов, текст профиля, расписание."""
+    """Применяет то, что передано: выбор каналов, источников, профиль и расписание.
+
+    Старый запрос с только ``items``/``interest``/``digest`` работает как
+    прежде: новые поля ``sources`` и ``channel_categories`` необязательны.
+    """
     result = {}
+    apply_channels = req.get("apply_channels", True)
+    if "apply_channels" not in req and "items" in req and not req.get("items"):
+        # Пустой старый items по-прежнему глушит каналы, а новый source-only
+        # запрос не должен случайно менять Telegram-выбор.
+        if any(req.get(key) is not None for key in
+               ("sources", "source_items", "channel_categories", "categories")):
+            apply_channels = False
     if "items" in req:
-        result["channels"] = apply_selection(conn, req["items"])
+        result["channels"] = apply_selection(conn, req["items"]) if apply_channels else 0
+    channel_categories = req.get("channel_categories")
+    if channel_categories is None and isinstance(req.get("categories"), dict):
+        channel_categories = req["categories"]
+    if channel_categories is not None:
+        apply_channel_categories(conn, channel_categories)
+    source_items = req.get("sources", req.get("source_items"))
+    if source_items is not None:
+        result["sources"] = apply_source_selection(conn, source_items)
     interest = (req.get("interest") or "").strip()
     if interest:
         cur = db.current_profile(conn) or {}
@@ -127,8 +244,15 @@ async def listing(st, selftest):
             finally:
                 await client.disconnect()
         chosen = {r["id"]: r["mode"] for r in db.channels(conn)}
+        categories = {}
+        for row in conn.execute("SELECT external_id, category FROM sources WHERE kind='telegram'").fetchall():
+            try:
+                categories[int(row["external_id"])] = row["category"]
+            except (TypeError, ValueError):
+                pass
         for it in items:
             it["mode"] = chosen.get(it["id"])
+            it["category"] = categories.get(it["id"], db.DEFAULT_CATEGORY)
         return items
     finally:
         conn.close()
@@ -145,10 +269,15 @@ async def pipe_loop(st, selftest):
             action = req.get("action")
             if action == "list":
                 items = await listing(st, selftest)
-                emit("channels", items=items, profile=db.current_profile(conn), digest=effective_digest(st, conn))
+                emit("channels", items=items, profile=db.current_profile(conn), digest=effective_digest(st, conn),
+                     sources=source_listing(conn), categories=db.categories(conn))
             elif action == "save":
                 if selftest:
-                    emit("saved", channels=len(req.get("items", [])), profile_version=9, digest=req.get("digest"), selftest=True)
+                    saved = {"channels": len(req.get("items", [])), "profile_version": 9,
+                             "digest": req.get("digest"), "selftest": True}
+                    if "sources" in req:
+                        saved["sources"] = len(req["sources"])
+                    emit("saved", **saved)
                 else:
                     emit("saved", **save(conn, req))
             elif action == "stats":

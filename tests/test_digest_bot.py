@@ -260,5 +260,137 @@ class SlotTests(unittest.TestCase):
         self.assertEqual(logs[-1], "служба остановлена")
 
 
+class ClusterAndCategoryTests(unittest.TestCase):
+    def test_cluster_similar_keeps_best_and_escapes_other_source_links(self):
+        first = row(1, 8)
+        first.update(summary="Python release 2026: new API", channel_title="HN <&",
+                     source_kind="rss", category="AI", canonical_url="")
+        second = row(2, 9)
+        second.update(summary="python release 2026 new api", channel_title="Blog <&>",
+                      source_kind="hn", category="AI", canonical_url="",
+                      link="https://blog.example/post?a=1&b=2")
+        other = row(3, 7)
+        other.update(summary="Completely unrelated story", channel_title="Other")
+        clustered = digest.cluster_similar([first, second, other])
+        self.assertEqual(len(clustered), 2)
+        best = next(item for item in clustered if item["id"] == 2)
+        self.assertEqual([item["id"] for item in best["also"]], [1])
+        text = digest.format_item(best, "main")
+        self.assertIn("hn · AI", text)
+        self.assertIn("Также в:", text)
+        self.assertIn("Blog &lt;&amp;&gt;", text)
+        self.assertIn("a=1&amp;b=2", text)
+        self.assertNotIn("Blog <&>", text)
+
+    def test_cluster_similar_uses_canonical_url(self):
+        first = row(1, 4)
+        second = row(2, 8)
+        first.update(summary="one wording", canonical_url="https://example.com/story?id=7&utm_source=x")
+        second.update(summary="another wording", canonical_url="https://www.example.com/story?id=7")
+        clustered = digest.cluster_similar([first, second])
+        self.assertEqual(len(clustered), 1)
+        self.assertEqual(clustered[0]["id"], 2)
+        self.assertEqual(clustered[0]["also"][0]["id"], 1)
+
+    def test_source_limit_and_categories_keyboard(self):
+        rows = [row(i, 10 - i, topic=f"T{i}") for i in range(1, 7)]
+        for item in rows:
+            item["source_id"] = 1 if item["id"] <= 4 else 2
+            item["channel_title"] = f"Source {item['source_id']}"
+        main, borderline = digest.choose(rows, 0, 20, 20, 0, max_items_per_source=2)
+        self.assertEqual([item["id"] for item in main], [1, 2, 5, 6])
+        self.assertEqual(borderline, [])
+        # По умолчанию тоже действует лимит 5 на один источник.
+        same_source = [row(i, 10 - i, topic=f"T{i}") for i in range(1, 8)]
+        main, _ = digest.choose(same_source, 0, 20, 20, 0)
+        self.assertEqual(len(main), 5)
+
+        names = [f"Category {i}" for i in range(15)] + ["AI", "AI"]
+        keyboard = digest.categories_keyboard(names)
+        buttons = [button for line in keyboard["inline_keyboard"] for button in line]
+        self.assertEqual(buttons[0], {"text": "Всё", "callback_data": "t:all"})
+        self.assertEqual(len(buttons), 13)                       # Всё + не более 12 категорий
+        self.assertEqual(len({button["callback_data"] for button in buttons}), len(buttons))
+        self.assertTrue(all(len(button["callback_data"].encode("utf-8")) <= 64 for button in buttons))
+
+
+class CategoryTabTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.conn = db.connect(Path(tmp.name) / "curator.db")
+        self.addCleanup(self.conn.close)
+        self.st = type("St", (), {"lookback_hours": 24})()
+        db.set_meta(self.conn, "chat_id", ME)
+        db.upsert_channel(self.conn, -1001, title="Channel <&", username="a", category="AI")
+        db.upsert_channel(self.conn, -1002, title="News channel", username="b", category="News")
+        db.upsert_channel(self.conn, -1003, title="Muted", username="c", mode="muted", category="Hidden")
+        db.add_profile(self.conn, "Профиль", threshold=6, origin="initial")
+        specs = [(-1001, 1, 10, "AI <&> summary"), (-1001, 2, 9, "AI second"),
+                 (-1002, 1, 8, "News post"), (-1003, 1, 10, "Hidden post")]
+        posts = [Post(channel_id=channel, msg_id=msg, date=db.now(), text=f"text {channel} {msg}",
+                      link=f"https://example.com/{msg}?a=1&b=2") for channel, msg, _, _ in specs]
+        db.add_posts(self.conn, [(post, "") for post in posts])
+        ids = [self.conn.execute("SELECT id FROM posts WHERE channel_id=? AND msg_id=?",
+                                 (channel, msg)).fetchone()[0] for channel, msg, _, _ in specs]
+        db.add_scores(self.conn, [(pid, 1, score, "Тема <&>", summary, "m", "p")
+                                  for pid, (_, _, score, summary) in zip(ids, specs)])
+        digest_id = db.create_digest(self.conn, 1)
+        db.add_digest_item(self.conn, digest_id, ids[0], "main", 77)
+        self.before = self.conn.execute("SELECT count(*) FROM digest_items").fetchone()[0]
+
+    def callback(self, bot, data, uid=ME, chat=ME):
+        feedback.on_update(self.st, self.conn, bot, {"callback_query": {
+            "id": "tab-cq", "data": data, "from": {"id": uid}, "message": {"chat": {"id": chat}}}})
+
+    def test_categories_commands_show_only_active_tabs_without_writes(self):
+        for command in ("/categories", "/cats"):
+            bot = FakeBot()
+            feedback.on_update(self.st, self.conn, bot, {"message": {
+                "chat": {"id": ME, "type": "private"}, "text": command}})
+            payload = bot.calls[-1][1]
+            buttons = [button for line in payload["reply_markup"]["inline_keyboard"] for button in line]
+            self.assertEqual(buttons[0]["text"], "Всё")
+            self.assertIn("AI", [button["text"] for button in buttons])
+            self.assertIn("News", [button["text"] for button in buttons])
+            self.assertNotIn("Hidden", [button["text"] for button in buttons])
+            self.assertEqual(self.conn.execute("SELECT count(*) FROM digest_items").fetchone()[0], self.before)
+
+    def test_owner_tab_is_sorted_compact_and_does_not_touch_digest_items(self):
+        bot = FakeBot()
+        self.callback(bot, digest.category_callback("AI"))
+        sent = [payload for method, payload in bot.calls if method == "sendMessage"]
+        self.assertEqual(len(sent), 1)
+        text = sent[0]["text"]
+        self.assertLessEqual(len(text), 4096)
+        self.assertIn("Channel &lt;&amp;", text)
+        self.assertIn("10/10", text)
+        self.assertLess(text.index("10/10"), text.index("9/10"))
+        self.assertNotIn("News post", text)
+        self.assertNotIn("Hidden post", text)
+        self.assertIn("<a href=", text)
+        self.assertEqual(self.conn.execute("SELECT count(*) FROM digest_items").fetchone()[0], self.before)
+
+        bot = FakeBot()
+        self.callback(bot, "t:all")
+        text = [payload for method, payload in bot.calls if method == "sendMessage"][0]["text"]
+        self.assertIn("News post", text)
+        self.assertNotIn("Hidden post", text)
+
+    def test_foreign_tab_is_silent_and_long_lists_fit_telegram_limit(self):
+        bot = FakeBot()
+        self.callback(bot, "t:all", uid=999)
+        self.assertEqual(bot.calls, [])
+        self.assertEqual(self.conn.execute("SELECT count(*) FROM digest_items").fetchone()[0], self.before)
+
+        rows = [{"score": 10 - i, "channel_title": "Source " + "x" * 200,
+                 "category": "Category " + "y" * 200, "summary": "<&>" * 300,
+                 "link": f"https://example.com/{i}?a=1&b=2"} for i in range(10)]
+        text = feedback.category_list_text(rows)
+        self.assertLessEqual(len(text), 4096)
+        self.assertLessEqual(text.count("<a href="), 10)
+        self.assertNotIn("<&>", text)
+
+
 if __name__ == "__main__":
     unittest.main()

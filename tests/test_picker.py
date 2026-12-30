@@ -106,5 +106,65 @@ class PickerHttpTests(unittest.TestCase):
         self.assertEqual(status, 413)
 
 
+CATEGORY_DATA = dict(CHANNELS)
+CATEGORY_DATA["items"] = [dict(item, category="AI <&>" if item["id"] == -1000000000001 else "News")
+                          for item in CHANNELS["items"]]
+CATEGORY_DATA["sources"] = [{"id": 7, "kind": "rss", "title": "Feed <&>",
+                             "url": "https://feed.example/?a=1&b=2", "category": "News <&>",
+                             "mode": "peripheral"}]
+CATEGORY_DATA["categories"] = ["AI <&>", "News", "News <&>"]
+
+
+class CategoryRemote(FakeRemote):
+    def ask(self, req, timeout=0):
+        if req["action"] == "list":
+            self.calls.append(req)
+            return CATEGORY_DATA
+        return super().ask(req, timeout=timeout)
+
+
+class PickerCategoryTests(unittest.TestCase):
+    def setUp(self):
+        self.remote = CategoryRemote()
+        self.p = picker.Picker(SimpleNamespace(), remote_factory=lambda: self.remote)
+
+    def test_tabs_categories_and_non_telegram_rows_are_escaped(self):
+        page = self.p.render_get()
+        self.assertIn("Всё", page)
+        self.assertIn("AI &lt;&amp;&gt;", page)
+        self.assertIn('data-category="AI &lt;&amp;&gt;"', page)
+        self.assertIn('name="cat-1000000000001"', page)
+        self.assertIn('name="scat7"', page)
+        self.assertIn('name="sm7"', page)
+        self.assertIn("Feed &lt;&amp;&gt;", page)
+        self.assertIn("https://feed.example/?a=1&amp;b=2", page)
+        self.assertIn("function f()", page)                              # существующий поиск остаётся
+        self.assertNotIn("Feed <&>", page)
+
+    def test_save_sends_channel_and_source_categories_and_modes(self):
+        self.p.render_get()
+        self.remote.calls.clear()
+        page = self.p.render_post("/save", {
+            "c": ["-1000000000001"], "m-1000000000001": ["peripheral"],
+            "cat-1000000000001": ["AI <&>"], "cat-1000000000003": ["News"],
+            "scat7": ["News <&>"], "sm7": ["muted"],
+            "interest": ["Python"], "time": ["09:00"], "timezone": ["UTC"]})
+        self.assertIn("Выбрано каналов: 1", page)
+        request = self.remote.calls[0]
+        self.assertEqual(request["sources"], [{"id": 7, "mode": "muted", "category": "News <&>"}])
+        self.assertEqual(request["items"][0]["category"], "AI <&>")
+        self.assertIn({"id": -1000000000003, "category": "News"}, request["channel_categories"])
+
+    def test_source_only_save_does_not_mute_old_channels(self):
+        self.p.render_get()
+        self.remote.calls.clear()
+        self.p.render_post("/save", {"c": [], "scat7": ["News"], "sm7": ["core"],
+                                     "interest": [""], "time": ["09:00"], "timezone": ["UTC"]})
+        request = self.remote.calls[0]
+        self.assertEqual(request["items"], [])
+        self.assertFalse(request["apply_channels"])
+        self.assertEqual(request["sources"][0]["id"], 7)
+
+
 if __name__ == "__main__":
     unittest.main()
