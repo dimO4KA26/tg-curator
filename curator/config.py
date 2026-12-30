@@ -8,6 +8,8 @@ import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
+from .db import SOURCE_KINDS
+
 ROOT = Path(__file__).resolve().parent.parent
 MODES = ("core", "peripheral", "muted")
 BASE_SECRETS = ("TELEGRAM_API_ID", "TELEGRAM_API_HASH", "TELEGRAM_BOT_TOKEN")
@@ -20,6 +22,15 @@ class ConfigError(Exception):
 @dataclass(frozen=True)
 class Channel:
     id: str                 # "@username" или числовой id (-100…)
+    mode: str = "core"      # core | peripheral | muted
+
+
+@dataclass(frozen=True)
+class Source:
+    kind: str               # rss, hn, github, … (см. db.SOURCE_KINDS)
+    url: str
+    title: str = ""
+    category: str = "Общее"
     mode: str = "core"      # core | peripheral | muted
 
 
@@ -37,6 +48,7 @@ class Settings:
     db_path: Path
     session_path: Path
     channels: tuple
+    sources: tuple
     collect_interval_min: int
     initial_history_hours: int
     max_posts_per_run: int
@@ -112,6 +124,9 @@ def load(path=None, env=True):
 
     tg, col, pre = raw.get("telegram", {}), raw.get("collect", {}), raw.get("prefilter", {})
     llm, dig, fb, prof = raw.get("llm", {}), raw.get("digest", {}), raw.get("feedback", {}), raw.get("profile", {})
+    src_raw = raw.get("sources", [])
+    if isinstance(src_raw, dict):                   # [sources] list = [ … ] или [sources] sources = [ … ]
+        src_raw = src_raw.get("list", src_raw.get("sources", []))
 
     channels = []
     for c in tg.get("channels", []):
@@ -121,6 +136,20 @@ def load(path=None, env=True):
         if mode not in MODES:
             raise ConfigError(f"канал {c['id']}: mode {mode!r} не из {MODES}")
         channels.append(Channel(str(c["id"]), mode))
+
+    sources = []
+    for s in src_raw:
+        kind = str(s.get("kind", "")).strip().lower()
+        if kind not in SOURCE_KINDS:
+            raise ConfigError(f"[sources]: kind {kind!r} не из {SOURCE_KINDS}")
+        url = str(s.get("url", "")).strip()
+        if not url:
+            raise ConfigError(f"[sources]: у источника {kind!r} нет url")
+        mode = s.get("mode", "core")
+        if mode not in MODES:
+            raise ConfigError(f"[sources]: у источника {url} mode {mode!r} не из {MODES}")
+        sources.append(Source(kind, url, str(s.get("title", "") or url),
+                              str(s.get("category", "") or "Общее"), mode))
 
     providers = []
     for p in llm.get("providers", []):
@@ -143,6 +172,7 @@ def load(path=None, env=True):
         db_path=home / "data" / "curator.db",
         session_path=home / "sessions" / "curator.session",
         channels=tuple(channels),
+        sources=tuple(sources),
         collect_interval_min=col.get("interval_min", 15),
         initial_history_hours=col.get("initial_history_hours", 24),
         max_posts_per_run=col.get("max_posts_per_run", 200),

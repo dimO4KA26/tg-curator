@@ -8,7 +8,7 @@ import time
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
-from . import collector, config, db, dialogs, digest, feedback, scorer
+from . import collector, config, db, dialogs, digest, feedback, scorer, sources
 from .bot import Bot
 
 PRUNE_INTERVAL_S = 24 * 60 * 60
@@ -116,12 +116,15 @@ def run(st, log=print, stop=None):
             now = datetime.now(tz)
             if time.time() >= next_collect:
                 started = time.time()
+                sources.sync_sources(st, conn, log=log)
                 result = collector.run_collect(st, log=log)
+                src_result = sources.collect_all_sources(st, conn, log=log)
                 done, pending = scorer.score_pending(st, conn, db.now() - st.score_hours * 3600, log=log)
                 # Сборщик и оценщик пишут только о проблемах, поэтому итог оборота — здесь: по журналу видно, что служба жива
                 dropped = sum(v for k, v in result.items() if k not in ("new", "errors", "flood_waits"))
-                log(f"оборот за {time.time() - started:.0f} с: новых {result.get('new', 0)}, отброшено предфильтром {dropped}, "
-                    f"проблемных каналов {result.get('errors', 0) + result.get('flood_waits', 0)}; оценено {done} из {pending}")
+                log(f"оборот за {time.time() - started:.0f} с: новых {result.get('new', 0) + src_result.get('new', 0)}, "
+                    f"отброшено предфильтром {dropped}, проблемных каналов {result.get('errors', 0) + result.get('flood_waits', 0)}; "
+                    f"оценено {done} из {pending}")
                 next_collect = time.time() + st.collect_interval_min * 60
             slot = current_slot(now, schedule["times"])
             key = slot_timestamp(slot)              # UTC timestamp: смена часового пояса не сдвигает отметку

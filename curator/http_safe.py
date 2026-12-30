@@ -284,7 +284,7 @@ def _charset_from_headers(headers):
 
 
 def _fetch(url, timeout, max_bytes, headers, allow_hosts, resolver):
-    """Ядро fetch_bytes: возвращает (bytes, charset). Все внешние ошибки — FetchError."""
+    """Ядро fetch_bytes: возвращает (bytes, charset, headers). Все внешние ошибки — FetchError."""
     if max_bytes is None:
         max_bytes = DEFAULT_MAX_BYTES
     try:
@@ -339,7 +339,7 @@ def _fetch(url, timeout, max_bytes, headers, allow_hosts, resolver):
                 if len(body) > max_bytes:
                     raise FetchError(f"response exceeds max_bytes ({max_bytes})",
                                      status=int(status or 0), retryable=False)
-            return bytes(body), charset
+            return bytes(body), charset, dict(resp.headers.items())
     except FetchError:
         raise
     except urllib.error.HTTPError as exc:          # до HTTPErrorProcessor тело не доходит
@@ -358,21 +358,29 @@ def _fetch(url, timeout, max_bytes, headers, allow_hosts, resolver):
         raise FetchError(f"invalid URL: {exc}", status=0, retryable=False) from None
 
 
-def fetch_bytes(url, timeout=20, max_bytes=2_097_152, headers=None, allow_hosts=None, resolver=None):
-    """GET url → bytes. Редиректы только на публичные адреса; тело не длиннее max_bytes."""
-    body, _charset = _fetch(url, timeout, max_bytes, headers, allow_hosts, resolver)
-    return body
+def fetch_bytes(url, timeout=20, max_bytes=2_097_152, headers=None, allow_hosts=None, resolver=None,
+                with_headers=False):
+    """GET url → bytes. Редиректы только на публичные адреса; тело не длиннее max_bytes.
+
+    При ``with_headers=True`` возвращает (bytes, dict заголовков ответа) — для ETag/Last-Modified.
+    """
+    body, _charset, resp_headers = _fetch(url, timeout, max_bytes, headers, allow_hosts, resolver)
+    return (body, resp_headers) if with_headers else body
 
 
 def fetch_text(url, timeout=20, max_bytes=2_097_152, headers=None, allow_hosts=None, resolver=None,
-               encoding=None, errors="replace"):
+               encoding=None, errors="replace", with_headers=False):
     """GET url → str; charset берётся из Content-Type, иначе encoding/utf-8."""
-    body, charset = _fetch(url, timeout, max_bytes, headers, allow_hosts, resolver)
+    body, charset, resp_headers = _fetch(url, timeout, max_bytes, headers, allow_hosts, resolver)
+    text = None
     for candidate in (encoding, charset, "utf-8"):
         if not candidate:
             continue
         try:
-            return body.decode(candidate, errors=errors)
+            text = body.decode(candidate, errors=errors)
+            break
         except (LookupError, UnicodeDecodeError):
             continue
-    return body.decode("utf-8", "replace")
+    if text is None:
+        text = body.decode("utf-8", "replace")
+    return (text, resp_headers) if with_headers else text

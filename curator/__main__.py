@@ -72,11 +72,22 @@ def cmd_wizard(st, args):
 
 
 def cmd_collect(st, args):
-    """Один проход сборщика: подключиться, прочитать новое, отключиться."""
+    """Один проход сборщика: подключиться, прочитать новое, отключиться.
+
+    --only-sources прогоняет только не-Telegram источники (без требования Telegram-сессии).
+    """
     import time
-    from . import collector
+    from . import collector, sources
     started, notes = time.time(), []
-    result = collector.run_collect(st, log=notes.append)
+    if args.only_sources:
+        conn = db.connect(st.db_path)
+        try:
+            sources.sync_sources(st, conn, log=notes.append)
+            result = sources.collect_all_sources(st, conn, log=notes.append)
+        finally:
+            conn.close()
+    else:
+        result = collector.run_collect(st, log=notes.append)
     print("\n".join(notes))
     print(f"Проход за {time.time() - started:.0f} с: " + (", ".join(f"{k}={v}" for k, v in sorted(result.items())) or "ничего нового"))
     return 0
@@ -176,7 +187,9 @@ def main(argv=None):
     p.add_argument("--port", type=int, default=8766)
     p.add_argument("--no-browser", action="store_true")
     p.add_argument("--selftest", action="store_true")
-    sub.add_parser("collect", help="один проход: прочитать новые посты из выбранных каналов")
+    p = sub.add_parser("collect", help="один проход: прочитать новые посты из выбранных каналов")
+    p.add_argument("--only-sources", action="store_true",
+                   help="только не-Telegram источники (RSS/Atom и т.п.), без Telegram-сессии")
     p = sub.add_parser("score", help="оценить накопившиеся посты нейросетью (--dry-run — только показать)")
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--limit", type=int, default=0, help="не больше столько постов")
