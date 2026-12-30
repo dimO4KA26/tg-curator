@@ -1,8 +1,12 @@
 # -*- coding: utf-8 -*-
 """Выбор каналов, профиль и расписание — всё на временной базе, без Telegram."""
+import asyncio
+import io
+import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from curator import db, dialogs
 
@@ -52,6 +56,57 @@ class SelectionTests(unittest.TestCase):
         self.assertEqual(dialogs.effective_digest(st, self.conn), {"times": ["09:00", "20:00"], "timezone": "UTC"})
         db.set_meta(self.conn, "digest", {"timezone": "Europe/Chisinau"})
         self.assertEqual(dialogs.effective_digest(st, self.conn), {"times": ["09:00", "20:00"], "timezone": "Europe/Chisinau"})
+
+
+class SourceSelectionTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.path = Path(self.tmp.name) / "curator.db"
+        self.conn = db.connect(self.path)
+        self.addCleanup(self.conn.close)
+
+    def test_list_payload_contains_non_telegram_sources_and_categories(self):
+        source_id = db.upsert_source(self.conn, "rss", "https://feed.example", "Feed <&>",
+                                     "https://feed.example/?a=1&b=2", "IT <&>", "peripheral")
+        st = type("St", (), {})()
+        st.db_path, st.root = self.path, Path(self.tmp.name)
+        st.digest_times, st.timezone = ("09:00",), "UTC"
+        stdin, stdout = io.StringIO('{"action": "list"}\n'), io.StringIO()
+        with mock.patch.object(dialogs.sys, "stdin", stdin), mock.patch.object(dialogs.sys, "stdout", stdout):
+            asyncio.run(dialogs.pipe_loop(st, True))
+        event = json.loads(stdout.getvalue().strip())
+        self.assertEqual(event["event"], "channels")
+        self.assertEqual(event["sources"], [{"id": source_id, "kind": "rss", "title": "Feed <&>",
+                                             "url": "https://feed.example/?a=1&b=2",
+                                             "category": "IT <&>", "mode": "peripheral"}])
+        self.assertIn("IT <&>", event["categories"])
+
+    def test_save_categories_modes_and_old_telegram_fields(self):
+        channel_id = db.upsert_channel(self.conn, A, title="Channel", username="c")
+        source_id = db.upsert_source(self.conn, "rss", "feed", "Feed", "https://feed", "Old", "core",
+                                     cursor="keep", config_json={"x": 1})
+        result = dialogs.save(self.conn, {
+            "items": [{"id": channel_id, "mode": "core", "title": "Channel", "category": "AI <&>"}],
+            "channel_categories": [{"id": channel_id, "category": "AI <&>"}],
+            "sources": [{"id": source_id, "mode": "muted", "category": "News <&>"}],
+        })
+        self.assertEqual((result["channels"], result["sources"]), (1, 1))
+        telegram = self.conn.execute("SELECT category FROM sources WHERE kind='telegram' AND external_id=?",
+                                     (str(channel_id),)).fetchone()[0]
+        source = self.conn.execute("SELECT category, mode, cursor, config_json FROM sources WHERE id=?",
+                                   (source_id,)).fetchone()
+        self.assertEqual(telegram, "AI <&>")
+        self.assertEqual((source["category"], source["mode"], source["cursor"]), ("News <&>", "muted", "keep"))
+        self.assertEqual(json.loads(source["config_json"]), {"x": 1})
+
+        # Старый формат не стирает категорию и не требует новых полей.
+        old = dialogs.save(self.conn, {"items": [{"id": channel_id, "mode": "peripheral", "title": "Channel"}]})
+        self.assertEqual(old, {"channels": 1})
+        self.assertEqual(self.conn.execute("SELECT mode FROM channels WHERE id=?", (channel_id,)).fetchone()[0],
+                         "peripheral")
+        self.assertEqual(self.conn.execute("SELECT category FROM sources WHERE kind='telegram' AND external_id=?",
+                                           (str(channel_id),)).fetchone()[0], "AI <&>")
 
 
 if __name__ == "__main__":

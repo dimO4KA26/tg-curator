@@ -1,16 +1,21 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""Обработка нажатий 👍/👎 и сообщений боту. Фидбек сразу попадает в базу —
-следующий же проход оценщика возьмёт эти посты как примеры.
+"""Обработка нажатий 👍/👎, вкладок категорий и сообщений боту. Фидбек сразу
+попадает в базу — следующий же проход оценщика возьмёт эти посты как примеры.
 Команды и кнопки принимаются только от владельца: chat_id из .env (OWNER_CHAT_ID)
 или первый закреплённый в meta chat_id; чужие обновления молча игнорируются."""
+from html import escape
+
 from . import db
 from .bot import BotError
-from .digest import keyboard
+from .digest import categories_keyboard, categories_text, category_callback, keyboard
 
 HELP = ("Я читаю выбранные тобой каналы и присылаю подборку по твоим темам.\n"
         "👍 под постом — пригодилось, 👎 — не нужно. Отбор подстраивается под нажатия.\n"
+        "/categories или /cats — вкладки «Всё» и активных категорий.\n"
         "/stats — как идёт отбор.")
+
+TELEGRAM_TEXT_LIMIT = 4096
 
 
 def same_id(a, b):
@@ -45,6 +50,173 @@ def stats_text(conn):
     return "\n".join(lines)
 
 
+def _clip(value, limit):
+    """Одна строка без HTML-разметки; обрезаем до escape, а не после него."""
+    text = " ".join(str(value or "").split())
+    if limit <= 0:
+        return ""
+    if len(text) <= limit:
+        return text
+    return text[:max(0, limit - 1)].rstrip() + "…"
+
+
+def _value(row, name, default=""):
+    if isinstance(row, dict):
+        return row.get(name, default)
+    keys = getattr(row, "keys", None)
+    if callable(keys) and name in keys():
+        return row[name]
+    return getattr(row, name, default)
+
+
+def _category_entry(row, summary_limit=160, compact=False):
+    """Один кликабельный элемент вкладки; все динамические части экранированы."""
+    source = str(_value(row, "channel_title", "") or _value(row, "source_title", "") or
+                 _value(row, "source_kind", "") or _value(row, "source", "") or
+                 _value(row, "platform", "") or "источник")
+    category = str(_value(row, "category", "") or _value(row, "source_category", "") or "")
+    score = _value(row, "score", 0)
+    label_parts = [source]
+    if category:
+        label_parts.append(category)
+    label_parts.append(f"{score}/10")
+    label = _clip(" · ".join(label_parts), 45 if compact else 80)
+    link = str(_value(row, "link", "") or _value(row, "url", "") or
+               _value(row, "canonical_url", "") or _value(row, "canonical", "") or "#")
+    if len(link) > 1000:
+        canonical = str(_value(row, "canonical_url", "") or _value(row, "canonical", "") or "")
+        if canonical and len(canonical) < len(link):
+            link = canonical             # предпочитаем короткий канонический адрес
+    summary = _clip(_value(row, "summary", "") or _value(row, "text", ""), summary_limit)
+    text = f'<a href="{escape(link, quote=True)}">{escape(label)}</a>'
+    if summary:
+        text += "\n" + escape(summary)
+    return text
+
+
+def _category_message(header, entries):
+    return header + ("\n" + "\n".join(entries) if entries else "")
+
+
+def _row_sort_key(row):
+    try:
+        score = float(_value(row, "score", 0) or 0)
+    except (TypeError, ValueError):
+        score = 0.0
+    try:
+        date = int(_value(row, "date", 0) or 0)
+    except (TypeError, ValueError):
+        date = 0
+    return -score, -date
+
+
+def category_list_text(rows, category=None, lookback_hours=24, max_chars=TELEGRAM_TEXT_LIMIT):
+    """Компактный HTML-список для вкладки, не длиннее лимита Telegram.
+
+    Сначала пытаемся оставить сводку, затем постепенно укорачиваем её. Если
+    даже короткий элемент не помещается, пропускаем его; заголовок и все
+    динамические значения заранее ограничены по длине.
+    """
+    label = "Всё" if category is None else str(category)
+    try:
+        hours = max(0, int(lookback_hours))
+    except (TypeError, ValueError):
+        hours = 24
+    try:
+        max_chars = max(1, int(max_chars))
+    except (TypeError, ValueError):
+        max_chars = TELEGRAM_TEXT_LIMIT
+    header = f"📋 {escape(_clip(label, 60))} · за {hours} ч"
+    rows = sorted(list(rows or []), key=_row_sort_key)[:10]
+    entries = []
+
+    def fits(candidate):
+        return len(_category_message(header, [*entries, candidate])) <= max_chars
+
+    for row in rows:
+        for summary_limit in (160, 100, 60, 30, 0):
+            candidate = _category_entry(row, summary_limit)
+            if fits(candidate):
+                entries.append(candidate)
+                break
+        else:
+            # Даже в самом компактном варианте оставляем короткую сводку,
+            # если она есть в исходной строке.
+            candidate = _category_entry(row, 10, compact=True)
+            if fits(candidate):
+                entries.append(candidate)
+
+    text = _category_message(header, entries)
+    if not entries:
+        note = "Свежих оценённых постов нет." if not rows else "Посты не помещаются в сообщение."
+        if len(header) + 1 + len(note) <= max_chars:
+            text = header + "\n" + note
+    # Страховка для нестандартного max_chars: никогда не отправляем больше.
+    while len(text) > max_chars and entries:
+        entries.pop()
+        text = _category_message(header, entries)
+    if len(text) > max_chars:
+        text = escape(_clip(label, max(1, max_chars // 6)))[:max_chars]
+    return text
+
+
+# Короткий алиас полезен для внешних проверок и не меняет основной API.
+category_text = category_list_text
+
+
+def _category_for_callback(conn, data):
+    """(найдена ли вкладка, категория или None для «Всё», подпись)."""
+    if data == "t:all":
+        return True, None, "Всё"
+    if not data.startswith("t:"):
+        return False, None, ""
+    categories = db.active_categories(conn)[:12]
+    for index, category in enumerate(categories):
+        expected = category_callback(category)
+        if data == expected or data == f"{expected}:{index}":
+            return True, category, category
+    token = data[2:]
+    # Индексная форма тоже понятна ручным/старым callback: t:0 или t:i0.
+    if token.startswith("i") and token[1:].isdigit():
+        index = int(token[1:])
+    elif token.isdigit():
+        index = int(token)
+    else:
+        return False, None, ""
+    if 0 <= index < len(categories):
+        return True, categories[index], categories[index]
+    return False, None, ""
+
+
+def _show_category(st, conn, bot, callback, category, label, chat_id):
+    try:
+        hours = max(0, int(getattr(st, "lookback_hours", 24)))
+    except (TypeError, ValueError):
+        hours = 24
+    cutoff = db.now() - hours * 3600
+    rows = list(db.tab_candidates(conn, db.current_profile(conn), cutoff,
+                                  category=category, limit=10))
+    fresh = []
+    for row in rows:
+        date = _value(row, "date", None)
+        if date is not None:
+            try:
+                if int(date) < cutoff:
+                    continue
+            except (TypeError, ValueError):
+                pass
+        fresh.append(row)
+    rows = fresh
+    if category is not None:
+        rows = [row for row in rows if str(_value(row, "category", "") or
+                                           _value(row, "source_category", "") or "") == category]
+    text = category_list_text(rows, category=category, lookback_hours=hours)
+    bot.call("answerCallbackQuery", {"callback_query_id": callback.get("id", ""), "text": label})
+    bot.call("sendMessage", {"chat_id": chat_id, "text": text, "parse_mode": "HTML",
+                             "disable_web_page_preview": True,
+                             "reply_markup": categories_keyboard(conn)})
+
+
 def on_callback(st, conn, bot, callback):
     owner = owner_id(st, conn)
     if owner is None:
@@ -55,6 +227,11 @@ def on_callback(st, conn, bot, callback):
     if not (same_id(frm.get("id"), owner) and same_id(msg_chat.get("id"), owner)):
         return                                     # чужой callback или чужой чат — молча игнорируем
     data = callback.get("data") or ""
+    if data.startswith("t:"):
+        found, category, label = _category_for_callback(conn, data)
+        if found:
+            _show_category(st, conn, bot, callback, category, label, msg_chat.get("id", frm.get("id")))
+        return                                     # просмотр вкладки не пишет digest_items/labels
     if data[:1] not in ("u", "d") or not data[1:].isdigit():
         return
     post_id, label = int(data[1:]), 1 if data[0] == "u" else -1
@@ -95,5 +272,8 @@ def on_update(st, conn, bot, update):
     text = (msg.get("text") or "").strip()
     if text.startswith("/start"):
         bot.call("sendMessage", {"chat_id": uid, "text": HELP})
+    elif text.startswith(("/categories", "/cats")):
+        bot.call("sendMessage", {"chat_id": uid, "text": categories_text(),
+                                 "reply_markup": categories_keyboard(conn)})
     elif text.startswith("/stats"):
         bot.call("sendMessage", {"chat_id": uid, "text": stats_text(conn)})

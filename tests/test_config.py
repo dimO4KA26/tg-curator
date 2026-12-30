@@ -45,6 +45,7 @@ class ConfigTests(unittest.TestCase):
         self.assertEqual([c.mode for c in st.channels], ["core", "peripheral"])
         self.assertEqual(st.digest_times, ("09:30",))
         self.assertEqual(st.collect_interval_min, 15)                         # значение по умолчанию
+        self.assertEqual(st.max_items_per_source, 5)                          # лимит одного источника
         self.assertEqual(st.keep_days, 60)                                    # автоочистка по умолчанию
         self.assertEqual((st.profile["threshold"], st.profile["interest"]), (7, "Меня интересуют мосты"))
         self.assertEqual(st.providers[0].base_url, "https://x.example/v1")    # хвостовой слэш убран
