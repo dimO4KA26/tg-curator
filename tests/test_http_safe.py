@@ -8,7 +8,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
 from urllib.parse import urlsplit
 
-from curator.http_safe import FetchError, fetch_bytes, fetch_text, validate_public_url
+from curator.http_safe import (FetchError, fetch_bytes, fetch_text, post_bytes, post_json,
+                               validate_public_url)
 
 PUBLIC_IP = "93.184.216.34"
 
@@ -138,6 +139,21 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self._send(404, b"?")
 
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(length) if length else b""
+        path = urlsplit(self.path).path
+        if path == "/echo":
+            self._send(200, body, {"Content-Type": self.headers.get("Content-Type") or ""})
+        elif path == "/json":
+            self._send(200, b'{"ok": true, "n": 1}', {"Content-Type": "application/json"})
+        elif path == "/big":
+            self._send(200, b"x" * 10_000)
+        elif path in ("/404", "/403", "/429", "/500"):
+            self._send(int(path[1:]), b"status page")
+        else:
+            self._send(404, b"?")
+
 
 class FetchTests(unittest.TestCase):
     def setUp(self):
@@ -239,6 +255,50 @@ class FetchTests(unittest.TestCase):
         with self.assertRaises(FetchError) as ctx:
             self.fetch("/500", headers={"Authorization": "Bearer VERYSECRET"})
         self.assertNotIn("VERYSECRET", str(ctx.exception))
+
+
+class PostTests(FetchTests):
+    def post(self, path, **kwargs):
+        kwargs.setdefault("resolver", public_resolver)
+        return post_bytes(self.base + path, **kwargs)
+
+    def test_post_bytes_form_and_raw(self):
+        self.assertEqual(self.post("/echo", data={"a": "1", "b": "2"}), b"a=1&b=2")
+        self.assertEqual(self.post("/echo", data=b"raw-body"), b"raw-body")
+        self.assertEqual(self.post("/echo", data="text"), b"text")
+
+    def test_post_json_parses_response(self):
+        parsed = post_json(self.base + "/json", {"q": "x"}, resolver=public_resolver)
+        self.assertEqual(parsed, {"ok": True, "n": 1})
+
+    def test_post_private_ip_blocked(self):
+        with self.assertRaises(FetchError):
+            post_bytes("http://127.0.0.1/ok", data=b"x")
+        with self.assertRaises(FetchError):
+            post_json("http://10.0.0.1/ok", {"q": 1})
+
+    def test_post_max_bytes(self):
+        with self.assertRaises(FetchError):
+            self.post("/big", data=b"x", max_bytes=100)
+        self.assertEqual(self.post("/echo", data=b"hi", max_bytes=2), b"hi")
+
+    def test_post_redact_masks_secrets(self):
+        err = FetchError("failed with my-custom-secret-123", redact=["my-custom-secret-123"])
+        self.assertNotIn("my-custom-secret-123", str(err))
+        self.assertIn("<ключ>", str(err))
+        err = FetchError("failed with my-custom-secret-123", secrets=["my-custom-secret-123"])
+        self.assertNotIn("my-custom-secret-123", str(err))
+        # redact доходит до сетевой ошибки: секрет из URL не светится в FetchError
+        with self.assertRaises(FetchError) as ctx:
+            post_bytes("http://user:my-custom-secret-123@example.test/ok", data=b"x",
+                       resolver=public_resolver, redact=["my-custom-secret-123"])
+        self.assertNotIn("my-custom-secret-123", str(ctx.exception))
+
+    def test_post_status_mapping(self):
+        with self.assertRaises(FetchError) as ctx:
+            self.post("/429", data=b"x")
+        self.assertEqual(ctx.exception.status, 429)
+        self.assertTrue(ctx.exception.retryable)
 
 
 if __name__ == "__main__":
