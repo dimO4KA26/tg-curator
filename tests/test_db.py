@@ -127,6 +127,46 @@ class DbTests(unittest.TestCase):
         st = db.stats(self.conn)
         self.assertEqual((st["👍"], st["👎"], st["Постов в базе"]), (0, 2, 2))
 
+    def test_label_reason_set_normalizes_truncates_and_is_returned(self):
+        db.add_posts(self.conn, [(post(1), "")])
+        pid = self.post_id(1)
+        cols = {r["name"]: r for r in self.conn.execute("PRAGMA table_info(labels)")}
+        self.assertEqual(cols["reason"]["type"], "TEXT")
+        self.assertEqual(cols["reason"]["notnull"], 1)
+        cleaned = db.set_label_reason(self.conn, pid, "  много\n\t воды   про другое ")
+        self.assertEqual(cleaned, "много воды про другое")
+        row = db.labels(self.conn)[0]
+        self.assertEqual((row["label"], row["reason"]), (-1, "много воды про другое"))
+        self.assertEqual(db.labels_by_sign(self.conn, -1)[0]["reason"], "много воды про другое")
+        self.assertEqual(db.labels_by_sign(self.conn, 1), [])
+        cleaned = db.set_label_reason(self.conn, pid, "слово " * 100)
+        self.assertEqual(len(cleaned), 200)
+        self.assertEqual(len(db.labels(self.conn)[0]["reason"]), 200)
+
+    def test_upvote_resets_dislike_reason(self):
+        db.add_posts(self.conn, [(post(1), "")])
+        pid = self.post_id(1)
+        db.set_label(self.conn, pid, -1)
+        self.assertEqual(db.labels(self.conn)[0]["reason"], "")
+        db.set_label_reason(self.conn, pid, "Реклама")
+        db.set_label(self.conn, pid, 1)                      # 👎 → 👍: причина сброшена
+        row = db.labels(self.conn)[0]
+        self.assertEqual((row["label"], row["reason"]), (1, ""))
+        db.set_label(self.conn, pid, -1)
+        self.assertEqual(db.labels(self.conn)[0]["reason"], "")
+
+    def test_find_post_by_message_id_from_digest_items(self):
+        db.add_posts(self.conn, [(post(1), "")])
+        pid = self.post_id(1)
+        db.create_digest(self.conn, 1)
+        db.add_digest_item(self.conn, 1, pid, "main", 77)
+        found = db.find_post_by_message_id(self.conn, 77)
+        self.assertEqual(found, pid)
+        self.assertEqual(found["post_id"], pid)
+        self.assertEqual(found["message_id"], 77)
+        self.assertIsNone(db.find_post_by_message_id(self.conn, 999))
+        self.assertIsNone(db.find_post_by_message_id(self.conn, None))
+
     def test_digest_items_unique_index_and_migration(self):
         db.add_posts(self.conn, [(post(1), "")])
         pid = self.post_id(1)
@@ -190,8 +230,54 @@ class CanonicalMigrationTests(unittest.TestCase):
         # повторное открытие идемпотентно
         conn.close()
         conn = db.connect(path)
+        self.addCleanup(conn.close)
         self.assertEqual(conn.execute("SELECT canonical_url FROM posts WHERE id=5").fetchone()[0],
                          "https://example.com/a")
+
+
+class LabelReasonMigrationTests(unittest.TestCase):
+    def test_legacy_labels_gains_reason_via_alter_without_rebuild(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name) / "legacy.db"
+        legacy = sqlite3.connect(path)
+        legacy.executescript("""
+            CREATE TABLE channels (
+                id INTEGER PRIMARY KEY, title TEXT NOT NULL, username TEXT,
+                mode TEXT NOT NULL DEFAULT 'core', last_msg_id INTEGER NOT NULL DEFAULT 0,
+                added_at INTEGER NOT NULL);
+            CREATE TABLE posts (
+                id INTEGER PRIMARY KEY, channel_id INTEGER NOT NULL REFERENCES channels(id),
+                msg_id INTEGER NOT NULL, date INTEGER NOT NULL, text TEXT NOT NULL DEFAULT '',
+                has_media INTEGER NOT NULL DEFAULT 0, media_type TEXT NOT NULL DEFAULT '',
+                fwd_from TEXT NOT NULL DEFAULT '', link TEXT NOT NULL DEFAULT '',
+                text_hash TEXT NOT NULL DEFAULT '', created_at INTEGER NOT NULL,
+                UNIQUE(channel_id, msg_id));
+            CREATE TABLE labels (
+                post_id INTEGER PRIMARY KEY REFERENCES posts(id),
+                label INTEGER NOT NULL CHECK (label IN (-1, 1)),
+                source TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+        """)
+        legacy.execute("INSERT INTO channels VALUES (-1007, 'Старый', 'old', 'core', 1, 1)")
+        legacy.execute("INSERT INTO posts VALUES (5, -1007, 1, 500, 'пост', 0, '', '', '', 'h', 501)")
+        legacy.execute("INSERT INTO labels VALUES (5, -1, 'digest', 503, 504)")
+        legacy.commit()
+        legacy.close()
+
+        conn = db.connect(path)
+        self.addCleanup(conn.close)
+        cols = {r["name"]: r for r in conn.execute("PRAGMA table_info(labels)")}
+        self.assertIn("reason", cols)
+        self.assertEqual(cols["reason"]["type"], "TEXT")
+        self.assertEqual(cols["reason"]["notnull"], 1)
+        self.assertEqual(cols["reason"]["dflt_value"], "''")
+        row = db.labels(conn)[0]
+        self.assertEqual((row["post_id"], row["label"], row["reason"]), (5, -1, ""))
+        # повторное открытие идемпотентно, данные целы
+        conn.close()
+        conn = db.connect(path)
+        self.addCleanup(conn.close)
+        self.assertEqual(db.labels(conn)[0]["reason"], "")
 
 
 if __name__ == "__main__":

@@ -248,11 +248,38 @@ def categories_text():
     return "📋 Подборка по категориям\nВыбирай вкладку — покажем свежие оценённые посты."
 
 
-def keyboard(post_id, label=0):
-    """Кнопки под постом. label — уже выбранное (1, -1 или 0): отмечается галочкой."""
-    return {"inline_keyboard": [[
+# Быстрые причины дизлайка: короткий код для callback_data → текст в labels.reason.
+QUICK_REASONS = (("ad", "Реклама"), ("off", "Не тема"), ("dup", "Повтор"), ("low", "Вода"))
+REASON_TEXT_BY_CODE = dict(QUICK_REASONS)
+REASONS_BY_CODE = REASON_TEXT_BY_CODE
+REASON_CODE_BY_TEXT = {text: code for code, text in QUICK_REASONS}
+TEXT_REASON_CODE = "txt"
+TEXT_REASON_LABEL = "✍️ Своя причина"
+
+
+def keyboard(post_id, label=0, reason=""):
+    """Кнопки под постом. label — уже выбранное (1, -1 или 0): отмечается галочкой.
+
+    После 👎 ниже появляются быстрые причины (и «своя причина» текстом):
+    выбранная отмечается ✅. callback_data вида ``r:<post_id>:<code>``
+    всегда укладывается в лимит Telegram в 64 байта.
+    """
+    rows = [[
         {"text": "👍 ✅" if label == 1 else "👍", "callback_data": f"u{post_id}"},
-        {"text": "👎 ✅" if label == -1 else "👎", "callback_data": f"d{post_id}"}]]}
+        {"text": "👎 ✅" if label == -1 else "👎", "callback_data": f"d{post_id}"}]]
+    if label == -1:
+        raw = str(reason or "").strip()
+        selected = REASON_TEXT_BY_CODE.get(raw, REASON_TEXT_BY_CODE.get(raw.lower(), raw))
+        quick = []
+        for code, text in QUICK_REASONS:
+            quick.append({"text": f"{text} ✅" if selected == text else text,
+                          "callback_data": f"r:{post_id}:{code}"})
+        rows.append(quick[:2])
+        rows.append(quick[2:])
+        is_custom = bool(selected) and selected not in REASON_CODE_BY_TEXT
+        rows.append([{"text": f"{TEXT_REASON_LABEL} ✅" if is_custom else TEXT_REASON_LABEL,
+                      "callback_data": f"r:{post_id}:{TEXT_REASON_CODE}"}])
+    return {"inline_keyboard": rows}
 
 
 def _also_entries(row):

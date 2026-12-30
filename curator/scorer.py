@@ -38,8 +38,11 @@ BATCH_PAUSE_S = 2.0        # между батчами: бесплатные л�
 
 
 def clip(text, n):
-    """Одной строкой и не длиннее n символов."""
-    text = " ".join((text or "").split())
+    """Одной строкой и не длиннее n символов (переносы/пробелы → один пробел)."""
+    text = " ".join(str(text or "").split())
+    if n is None or int(n) <= 0:
+        return ""
+    n = int(n)
     return text if len(text) <= n else text[:n - 1].rstrip() + "…"
 
 
@@ -49,9 +52,22 @@ def kw_line(keywords):
     return ", ".join(words) if words else "— (не заданы)"
 
 
+def _row_value(row, name, default=""):
+    if isinstance(row, dict):
+        return row.get(name, default)
+    keys = getattr(row, "keys", None)
+    if callable(keys) and name in keys():
+        return row[name]
+    return getattr(row, name, default)
+
+
 def examples_block(conn, per_side, limit=200):
     """Последние 👍/👎 как примеры: отдельными запросами до per_side с каждой стороны,
-    чтобы длинная серия 👍 не вытесняла свежие 👎."""
+    чтобы длинная серия 👍 не вытесняла свежие 👎.
+
+    У дизлайка с причиной дописываем её в ту же строку:
+    ``👎 [канал] текст — причина: …`` (clip убирает переносы строки).
+    """
     cap = max(0, min(per_side, limit))
     if not cap:
         return ""
@@ -61,7 +77,12 @@ def examples_block(conn, per_side, limit=200):
         return ""
     lines = ["Недавние оценки самого человека по постам из прошлых подборок (пригодилось — 👍, не пригодилось — 👎):"]
     lines += [f"👍 [{r['channel_title']}] {clip(r['text'], 220)}" for r in ups]
-    lines += [f"👎 [{r['channel_title']}] {clip(r['text'], 220)}" for r in downs]
+    for r in downs:
+        line = f"👎 [{r['channel_title']}] {clip(r['text'], 220)}"
+        reason = clip(_row_value(r, "reason", ""), 160)
+        if reason:
+            line += f" — причина: {reason}"
+        lines.append(line)
     return "\n".join(lines)
 
 

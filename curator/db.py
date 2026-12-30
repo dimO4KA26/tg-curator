@@ -95,7 +95,8 @@ CREATE TABLE IF NOT EXISTS labels (
     label      INTEGER NOT NULL CHECK (label IN (-1, 1)),   -- 1 = 👍, -1 = 👎
     source     TEXT NOT NULL,                     -- digest | audit | borderline
     created_at INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL
+    updated_at INTEGER NOT NULL,
+    reason     TEXT NOT NULL DEFAULT ''           -- почему поставлен 👎 (пусто — без объяснения)
 );
 
 CREATE TABLE IF NOT EXISTS profiles (
@@ -227,6 +228,18 @@ def _ensure_post_indexes(conn):
                  "WHERE source_id IS NOT NULL")
 
 
+def _ensure_label_columns(conn):
+    """Мягко добавляет ``labels.reason`` в старые базы одним ALTER TABLE.
+
+    Таблица не пересобирается: существующие метки получают пустую причину
+    по DEFAULT. Повторные вызовы безопасны (проверка через PRAGMA).
+    """
+    if not _table_exists(conn, "labels"):
+        return
+    if "reason" not in _table_info(conn, "labels"):
+        conn.execute("ALTER TABLE labels ADD COLUMN reason TEXT NOT NULL DEFAULT ''")
+
+
 def _backfill_telegram_sources(conn):
     """Зеркалирует старые каналы в sources и связывает уже накопленные посты.
 
@@ -251,6 +264,7 @@ def _backfill_telegram_sources(conn):
 def _migrate_schema(conn):
     _ensure_post_columns(conn)
     _ensure_post_indexes(conn)
+    _ensure_label_columns(conn)
     _backfill_telegram_sources(conn)
 
 
@@ -740,30 +754,121 @@ def add_scores(conn, rows):
     conn.commit()
 
 
+class _PostByMessageId(int):
+    """post_id как int, который дополнительно отдаёт поля digest_items по имени.
+
+    ``find_post_by_message_id`` нужен прежде всего как готовый post_id для
+    ``set_label_reason``; доступ по ключу (``result["post_id"]``) оставлен
+    для читателей, ожидающих строку таблицы.
+    """
+
+    def __new__(cls, post_id, message_id=None, digest_id=None, kind=None):
+        obj = super().__new__(cls, int(post_id))
+        obj._data = {"post_id": int(post_id), "message_id": message_id,
+                     "digest_id": digest_id, "kind": kind}
+        obj.post_id = int(post_id)
+        obj.message_id = message_id
+        obj.digest_id = digest_id
+        obj.kind = kind
+        return obj
+
+    @property
+    def id(self):
+        return int(self)
+
+    def __getitem__(self, key):
+        if isinstance(key, str):
+            if key == "id":
+                return int(self)
+            try:
+                return self._data[key]
+            except KeyError:
+                raise IndexError(key) from None
+        values = tuple(self._data[name] for name in ("post_id", "message_id", "digest_id", "kind"))
+        return values[key]
+
+    def keys(self):
+        return list(self._data.keys())
+
+    def get(self, key, default=None):
+        if key == "id":
+            return int(self)
+        return self._data.get(key, default)
+
+
 def set_label(conn, post_id, label, source="digest"):
-    """Ставит или меняет метку поста (1 = 👍, -1 = 👎)."""
+    """Ставит или меняет метку поста (1 = 👍, -1 = 👎).
+
+    Смена 👎 → 👍 сбрасывает причину дизлайка: у лайка объяснения нет.
+    """
     if label not in (-1, 1):
         raise ValueError(f"метка должна быть 1 или -1, а не {label!r}")
+    _ensure_label_columns(conn)
     t = now()
     conn.execute(
         "INSERT INTO labels (post_id, label, source, created_at, updated_at) VALUES (?,?,?,?,?) "
-        "ON CONFLICT(post_id) DO UPDATE SET label=excluded.label, updated_at=excluded.updated_at",
+        "ON CONFLICT(post_id) DO UPDATE SET label=excluded.label, updated_at=excluded.updated_at, "
+        "reason=CASE WHEN excluded.label = 1 THEN '' ELSE labels.reason END",
         (post_id, label, source, t, t))
     conn.commit()
 
 
+def set_label_reason(conn, post_id, reason, source="digest"):
+    """Сохраняет причину дизлайка, при отсутствии метки ставит 👎.
+
+    Причина нормализуется в одну строку (пробелы/переносы — в один пробел)
+    и обрезается до 200 символов. Возвращает сохранённый текст.
+    """
+    _ensure_label_columns(conn)
+    cleaned = " ".join(str(reason or "").split())[:200]
+    t = now()
+    conn.execute(
+        "INSERT INTO labels (post_id, label, source, reason, created_at, updated_at) "
+        "VALUES (?, -1, ?, ?, ?, ?) "
+        "ON CONFLICT(post_id) DO UPDATE SET label=-1, reason=excluded.reason, "
+        "updated_at=excluded.updated_at",
+        (post_id, source, cleaned, t, t))
+    conn.commit()
+    return cleaned
+
+
+def find_post_by_message_id(conn, message_id):
+    """post_id карточки дайджеста по message_id сообщения бота или None.
+
+    Несколько постов одной склейки могут делить message_id; тогда самый
+    свежий выпуск и первая (основная) строка карточки в нём побеждают.
+    """
+    if message_id is None:
+        return None
+    try:
+        message_id = int(message_id)
+    except (TypeError, ValueError):
+        return None
+    row = conn.execute(
+        "SELECT post_id, message_id, digest_id, kind FROM digest_items "
+        "WHERE message_id=? ORDER BY digest_id DESC, rowid ASC LIMIT 1", (message_id,)).fetchone()
+    if row is None:
+        return None
+    try:
+        return _PostByMessageId(row["post_id"], row["message_id"], row["digest_id"], row["kind"])
+    except (IndexError, KeyError, TypeError):
+        return _PostByMessageId(row[0], row[1], row[2], row[3])
+
+
 def labels(conn, limit=200):
     """Последние метки вместе с текстом поста: примеры для промпта и материал для статистики."""
+    _ensure_label_columns(conn)
     return conn.execute(
-        "SELECT l.post_id, l.label, l.source, l.updated_at, p.text, p.link, " + _POST_SOURCE_COLUMNS +
+        "SELECT l.post_id, l.label, l.source, l.updated_at, p.text, p.link, " + _POST_SOURCE_COLUMNS + ", l.reason" +
         " FROM labels l JOIN posts p ON p.id = l.post_id " + _POST_SOURCE_JOINS +
         " ORDER BY l.updated_at DESC, l.post_id DESC LIMIT ?", (limit,)).fetchall()
 
 
 def labels_by_sign(conn, label, limit=5):
     """Последние limit меток одного знака (1 = 👍, -1 = 👎) вместе с текстом поста."""
+    _ensure_label_columns(conn)
     return conn.execute(
-        "SELECT l.post_id, l.label, l.source, l.updated_at, p.text, p.link, " + _POST_SOURCE_COLUMNS +
+        "SELECT l.post_id, l.label, l.source, l.updated_at, p.text, p.link, " + _POST_SOURCE_COLUMNS + ", l.reason" +
         " FROM labels l JOIN posts p ON p.id = l.post_id " + _POST_SOURCE_JOINS +
         " WHERE l.label = ? ORDER BY l.updated_at DESC, l.post_id DESC LIMIT ?", (label, limit)).fetchall()
 
@@ -799,6 +904,12 @@ def get_meta(conn, key, default=None):
 def set_meta(conn, key, value):
     conn.execute("INSERT INTO meta (key, value) VALUES (?, ?) "
                  "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, json.dumps(value, ensure_ascii=False)))
+    conn.commit()
+
+
+def delete_meta(conn, key):
+    """Удаляет настройку из meta (get_meta после этого вернёт default)."""
+    conn.execute("DELETE FROM meta WHERE key=?", (key,))
     conn.commit()
 
 

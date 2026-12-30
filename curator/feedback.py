@@ -8,7 +8,8 @@ from html import escape
 
 from . import db
 from .bot import BotError
-from .digest import categories_keyboard, categories_text, category_callback, keyboard
+from .digest import (REASON_TEXT_BY_CODE, TEXT_REASON_CODE, categories_keyboard,
+                     categories_text, category_callback, keyboard)
 
 HELP = ("Я читаю выбранные тобой каналы и присылаю подборку по твоим темам.\n"
         "👍 под постом — пригодилось, 👎 — не нужно. Отбор подстраивается под нажатия.\n"
@@ -217,6 +218,54 @@ def _show_category(st, conn, bot, callback, category, label, chat_id):
                              "reply_markup": categories_keyboard(conn)})
 
 
+PENDING_REASON_TTL_S = 600
+REASON_PROMPT = "Напиши одной строкой, почему пост не подошёл, или /cancel"
+
+
+def _clear_pending_reason(conn):
+    if hasattr(db, "delete_meta"):
+        db.delete_meta(conn, "pending_reason")
+    else:
+        db.set_meta(conn, "pending_reason", None)
+
+
+def _active_pending_reason(conn):
+    """Живой (неистёкший) pending_reason или None; истёкший сразу чистим."""
+    pending = db.get_meta(conn, "pending_reason")
+    if not pending:
+        return None
+    if not isinstance(pending, dict):
+        _clear_pending_reason(conn)
+        return None
+    try:
+        post_id = int(pending.get("post_id"))
+    except (TypeError, ValueError):
+        _clear_pending_reason(conn)
+        return None
+    expires_at = pending.get("expires_at")
+    if expires_at is not None:
+        try:
+            expires_at = int(expires_at)
+        except (TypeError, ValueError):
+            _clear_pending_reason(conn)
+            return None
+        if expires_at <= db.now():
+            _clear_pending_reason(conn)
+            return None
+    return {"post_id": post_id, "message_id": pending.get("message_id"),
+            "expires_at": expires_at}
+
+
+def _edit_keyboard(bot, chat_id, message_id, post_id, label, reason=""):
+    if not chat_id or not message_id:
+        return
+    try:
+        bot.call("editMessageReplyMarkup", {"chat_id": chat_id, "message_id": message_id,
+                                            "reply_markup": keyboard(post_id, label, reason)})
+    except BotError:                            # повторное нажатие: «message is not modified»
+        pass
+
+
 def on_callback(st, conn, bot, callback):
     owner = owner_id(st, conn)
     if owner is None:
@@ -232,20 +281,74 @@ def on_callback(st, conn, bot, callback):
         if found:
             _show_category(st, conn, bot, callback, category, label, msg_chat.get("id", frm.get("id")))
         return                                     # просмотр вкладки не пишет digest_items/labels
+    if data.startswith("r:"):
+        parts = data.split(":")
+        if len(parts) != 3 or not parts[1].isdigit():
+            return
+        post_id, code = int(parts[1]), parts[2]
+        if code == TEXT_REASON_CODE:
+            db.set_meta(conn, "pending_reason",
+                        {"post_id": post_id, "message_id": msg.get("message_id"),
+                         "expires_at": db.now() + PENDING_REASON_TTL_S})
+            bot.call("sendMessage", {"chat_id": msg_chat.get("id", frm.get("id")),
+                                     "text": REASON_PROMPT,
+                                     "reply_markup": {"force_reply": True}})
+            return
+        reason = REASON_TEXT_BY_CODE.get(code)
+        if reason is None:
+            return
+        db.set_label_reason(conn, post_id, reason)
+        _edit_keyboard(bot, msg_chat.get("id"), msg.get("message_id"), post_id, -1, reason)
+        bot.call("answerCallbackQuery", {"callback_query_id": callback.get("id", ""),
+                                         "text": f"Учту: {reason}"})
+        return
     if data[:1] not in ("u", "d") or not data[1:].isdigit():
         return
     post_id, label = int(data[1:]), 1 if data[0] == "u" else -1
     kind = conn.execute("SELECT kind FROM digest_items WHERE post_id=? ORDER BY digest_id DESC LIMIT 1",
                         (post_id,)).fetchone()
     db.set_label(conn, post_id, label, source=kind[0] if kind else "digest")
+    reason = ""
+    if label == -1:                               # повторный 👎 не должен терять уже выбранную причину на клавиатуре
+        row = conn.execute("SELECT reason FROM labels WHERE post_id=?", (post_id,)).fetchone()
+        if row:
+            reason = row[0] or ""
     if msg.get("message_id"):
         try:
             bot.call("editMessageReplyMarkup", {"chat_id": msg_chat["id"], "message_id": msg["message_id"],
-                                                "reply_markup": keyboard(post_id, label)})
+                                                "reply_markup": keyboard(post_id, label, reason)})
         except BotError:                            # повторное нажатие той же кнопки: «message is not modified»
             pass
     bot.call("answerCallbackQuery", {"callback_query_id": callback["id"],
                                      "text": "Учту 👍" if label == 1 else "Понял, меньше такого"})
+
+
+def _handle_reason_text(conn, bot, msg, uid, text):
+    """Текст владельца как причина дизлайка: сначала прямой Reply на карточку,
+    иначе активный pending_reason. Возвращает True, если причина сохранена."""
+    reply = msg.get("reply_to_message") or {}
+    reply_id = reply.get("message_id") if isinstance(reply, dict) else getattr(reply, "message_id", None)
+    if reply_id is None:                          # запасной плоский вид того же поля
+        reply_id = (reply.get("reply_to_message_id") if isinstance(reply, dict)
+                    else getattr(reply, "reply_to_message_id", None)) or msg.get("reply_to_message_id")
+    if reply_id is not None:
+        found = db.find_post_by_message_id(conn, reply_id)
+        if found is not None:
+            post_id = int(found)
+            cleaned = db.set_label_reason(conn, post_id, text) or " ".join(str(text).split())[:200]
+            _edit_keyboard(bot, uid, reply_id, post_id, -1, cleaned)
+            bot.call("sendMessage", {"chat_id": uid, "text": f"Учту причину: {cleaned}"})
+            return True
+    pending = _active_pending_reason(conn)
+    if pending is None:
+        return False
+    post_id = pending["post_id"]
+    cleaned = db.set_label_reason(conn, post_id, text) or " ".join(str(text).split())[:200]
+    _clear_pending_reason(conn)
+    if pending.get("message_id"):
+        _edit_keyboard(bot, uid, pending["message_id"], post_id, -1, cleaned)
+    bot.call("sendMessage", {"chat_id": uid, "text": f"Учту причину: {cleaned}"})
+    return True
 
 
 def on_update(st, conn, bot, update):
@@ -270,10 +373,16 @@ def on_update(st, conn, bot, update):
         elif not same_id(uid, pinned):
             return                                 # чужой чат: не отвечаем и ничего не меняем
     text = (msg.get("text") or "").strip()
-    if text.startswith("/start"):
+    command = text.split()[0].split("@")[0] if text else ""
+    if command == "/cancel":
+        _clear_pending_reason(conn)
+        bot.call("sendMessage", {"chat_id": uid, "text": "Отменено."})
+    elif text.startswith("/start"):
         bot.call("sendMessage", {"chat_id": uid, "text": HELP})
     elif text.startswith(("/categories", "/cats")):
         bot.call("sendMessage", {"chat_id": uid, "text": categories_text(),
                                  "reply_markup": categories_keyboard(conn)})
     elif text.startswith("/stats"):
         bot.call("sendMessage", {"chat_id": uid, "text": stats_text(conn)})
+    elif text and not text.startswith("/"):
+        _handle_reason_text(conn, bot, msg, uid, text)

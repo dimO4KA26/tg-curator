@@ -44,6 +44,31 @@ class ChooseAndFormatTests(unittest.TestCase):
         kb = digest.keyboard(9, 1)["inline_keyboard"][0]
         self.assertEqual([(b["text"], b["callback_data"]) for b in kb], [("👍 ✅", "u9"), ("👎", "d9")])
 
+    def test_dislike_keyboard_adds_compact_quick_reasons(self):
+        plain = [b for line in digest.keyboard(9, 1)["inline_keyboard"] for b in line]
+        self.assertEqual(len(plain), 2)                       # 👍 — прежняя одна строка кнопок
+        self.assertEqual(len([b for line in digest.keyboard(9)["inline_keyboard"] for b in line]), 2)
+
+        kb = digest.keyboard(9, -1)["inline_keyboard"]
+        flat = [b for line in kb for b in line]
+        self.assertTrue(all(len(b["callback_data"].encode("utf-8")) <= 64 for b in flat))
+        by_code = {b["callback_data"]: b["text"] for b in flat}
+        self.assertEqual(by_code["r:9:ad"], "Реклама")
+        self.assertEqual(by_code["r:9:off"], "Не тема")
+        self.assertEqual(by_code["r:9:dup"], "Повтор")
+        self.assertEqual(by_code["r:9:low"], "Вода")
+        self.assertEqual(by_code["r:9:txt"], "✍️ Своя причина")
+        self.assertEqual(kb[0][1]["text"], "👎 ✅")
+        self.assertFalse(any("✅" in b["text"] for b in flat[2:]))
+
+        selected = {b["callback_data"]: b["text"]
+                    for line in digest.keyboard(9, -1, reason="Не тема")["inline_keyboard"] for b in line}
+        self.assertIn("✅", selected["r:9:off"])
+        self.assertNotIn("✅", selected["r:9:ad"])
+        custom = {b["callback_data"]: b["text"]
+                  for line in digest.keyboard(9, -1, reason="своя причина")["inline_keyboard"] for b in line}
+        self.assertIn("✅", custom["r:9:txt"])
+
     def test_header(self):
         now = datetime(2026, 12, 27, 9, 0, tzinfo=UTC)
         self.assertIn("ничего не набралось", digest.header_text([], [], now))
@@ -197,6 +222,115 @@ class FeedbackTests(unittest.TestCase):
                                                                         "from": {"id": ME},
                                                                         "message": {"message_id": 77, "chat": {"id": ME}}}})
         self.assertEqual(bot.calls[0][0], "answerCallbackQuery")
+
+
+    def _tap(self, bot, data, uid=ME, chat=ME, cq="cq"):
+        feedback.on_update(self.st, self.conn, bot, {"callback_query": {
+            "id": cq, "data": data, "from": {"id": uid},
+            "message": {"message_id": 77, "chat": {"id": chat}}}})
+
+    def _say(self, bot, text, uid=ME, reply_id=None):
+        msg = {"chat": {"id": uid, "type": "private"}, "text": text}
+        if reply_id is not None:
+            msg["reply_to_message"] = {"message_id": reply_id}
+        feedback.on_update(self.st, self.conn, bot, {"message": msg})
+
+    def test_quick_reason_saves_human_text_updates_keyboard_and_answers(self):
+        bot = FakeBot()
+        self._tap(bot, f"r:{self.pid}:ad")
+        row = db.labels(self.conn)[0]
+        self.assertEqual((row["label"], row["reason"]), (-1, "Реклама"))
+        self.assertEqual([m for m, p in bot.calls], ["editMessageReplyMarkup", "answerCallbackQuery"])
+        buttons = {b["callback_data"]: b["text"]
+                   for line in bot.calls[0][1]["reply_markup"]["inline_keyboard"] for b in line}
+        self.assertIn("✅", buttons[f"r:{self.pid}:ad"])
+        self.assertIn("Реклама", bot.calls[1][1]["text"])
+        bot2 = FakeBot()
+        self._tap(bot2, f"r:{self.pid}:off", cq="cq2")
+        self.assertEqual(db.labels(self.conn)[0]["reason"], "Не тема")
+        bot3 = FakeBot()
+        self._tap(bot3, f"d{self.pid}", cq="cq3")   # повторный 👎 кнопку причины не сбрасывает
+        buttons = {b["callback_data"]: b["text"]
+                   for line in bot3.calls[0][1]["reply_markup"]["inline_keyboard"] for b in line}
+        self.assertIn("✅", buttons[f"r:{self.pid}:off"])
+
+    def test_custom_reason_txt_then_plain_text(self):
+        bot = FakeBot()
+        self._tap(bot, f"r:{self.pid}:txt")
+        pending = db.get_meta(self.conn, "pending_reason")
+        self.assertEqual(pending["post_id"], self.pid)
+        self.assertEqual(pending["message_id"], 77)
+        self.assertGreater(pending["expires_at"], db.now())
+        self.assertLessEqual(pending["expires_at"], db.now() + 600)
+        self.assertEqual([m for m, p in bot.calls], ["sendMessage"])
+        self.assertEqual(bot.calls[0][1]["text"],
+                         "Напиши одной строкой, почему пост не подошёл, или /cancel")
+        self.assertEqual(bot.calls[0][1]["reply_markup"], {"force_reply": True})
+
+        bot2 = FakeBot()
+        self._say(bot2, "  воды много\n про другое ")
+        row = db.labels(self.conn)[0]
+        self.assertEqual((row["label"], row["reason"]), (-1, "воды много про другое"))
+        self.assertIsNone(db.get_meta(self.conn, "pending_reason"))
+        self.assertEqual([m for m, p in bot2.calls], ["editMessageReplyMarkup", "sendMessage"])
+        self.assertEqual(bot2.calls[0][1]["message_id"], 77)
+        buttons = {b["callback_data"]: b["text"]
+                   for line in bot2.calls[0][1]["reply_markup"]["inline_keyboard"] for b in line}
+        self.assertIn("✅", buttons[f"r:{self.pid}:txt"])
+        self.assertIn("воды много про другое", bot2.calls[1][1]["text"])
+
+    def test_cancel_clears_pending_reason(self):
+        bot = FakeBot()
+        self._tap(bot, f"r:{self.pid}:txt")
+        self.assertIsNotNone(db.get_meta(self.conn, "pending_reason"))
+        self._say(bot, "/cancel")
+        self.assertIsNone(db.get_meta(self.conn, "pending_reason"))
+        self.assertEqual(db.labels(self.conn), [])
+        self.assertEqual(bot.calls[-1][0], "sendMessage")
+        self.assertIn("Отменено", bot.calls[-1][1]["text"])
+
+    def test_expired_pending_reason_is_ignored_and_cleared(self):
+        db.set_meta(self.conn, "pending_reason",
+                    {"post_id": self.pid, "message_id": 77, "expires_at": db.now() - 1})
+        bot = FakeBot()
+        self._say(bot, "старая причина")
+        self.assertEqual(db.labels(self.conn), [])
+        self.assertEqual(bot.calls, [])
+        self.assertIsNone(db.get_meta(self.conn, "pending_reason"))
+
+    def test_reply_to_digest_card_saves_reason(self):
+        bot = FakeBot()
+        self._say(bot, "не по теме\n вообще", reply_id=77)
+        row = db.labels(self.conn)[0]
+        self.assertEqual((row["label"], row["reason"]), (-1, "не по теме вообще"))
+        self.assertEqual([m for m, p in bot.calls], ["editMessageReplyMarkup", "sendMessage"])
+        self.assertEqual(bot.calls[0][1]["message_id"], 77)
+        self.assertIn("не по теме вообще", bot.calls[1][1]["text"])
+
+    def test_command_is_not_saved_as_reason(self):
+        db.set_meta(self.conn, "pending_reason",
+                    {"post_id": self.pid, "message_id": 77, "expires_at": db.now() + 600})
+        bot = FakeBot()
+        self._say(bot, "/stats", reply_id=77)
+        self.assertEqual(db.labels(self.conn), [])
+        self.assertIsNotNone(db.get_meta(self.conn, "pending_reason"))
+
+    def test_foreign_reason_callbacks_and_messages_are_fully_ignored(self):
+        bot = FakeBot()
+        for data in (f"r:{self.pid}:ad", f"r:{self.pid}:txt"):
+            self._tap(bot, data, uid=999)
+            self._tap(bot, data, chat=999)
+        self.assertEqual(db.labels(self.conn), [])
+        self.assertIsNone(db.get_meta(self.conn, "pending_reason"))
+        self.assertEqual(bot.calls, [])
+
+        db.set_meta(self.conn, "pending_reason",
+                    {"post_id": self.pid, "message_id": 77, "expires_at": db.now() + 600})
+        self._say(bot, "чужая причина", uid=999, reply_id=77)
+        self._say(bot, "/cancel", uid=999)
+        self.assertEqual(db.labels(self.conn), [])
+        self.assertEqual(db.get_meta(self.conn, "pending_reason")["post_id"], self.pid)
+        self.assertEqual(bot.calls, [])
 
 
 class SlotTests(unittest.TestCase):

@@ -143,5 +143,47 @@ class AskTests(unittest.TestCase):
         self.assertIn("Пост номер 6", block)                  # последний 👎
 
 
+class ExamplesReasonTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.conn = db.connect(Path(tmp.name) / "curator.db")
+        self.addCleanup(self.conn.close)
+        db.upsert_channel(self.conn, -1001, title="Канал")
+        from curator.model import Post
+        db.add_posts(self.conn, [(Post(channel_id=-1001, msg_id=i, date=db.now(), text=f"Пост номер {i}"),
+                                  "") for i in (1, 2, 3)])
+        self.ids = {i: self.conn.execute("SELECT id FROM posts WHERE msg_id=?", (i,)).fetchone()[0]
+                    for i in (1, 2, 3)}
+
+    def test_dislike_reason_is_appended_on_same_line_and_empty_reason_omitted(self):
+        db.set_label_reason(self.conn, self.ids[1], "Реклама и вода")
+        db.set_label(self.conn, self.ids[2], -1)                 # дизлайк без причины
+        db.set_label(self.conn, self.ids[3], 1)
+        block = scorer.examples_block(self.conn, 5)
+        lines = block.splitlines()
+        with_reason = [line for line in lines if "Пост номер 1" in line]
+        self.assertEqual(len(with_reason), 1)                    # причина не разорвала строку
+        self.assertTrue(with_reason[0].endswith(" — причина: Реклама и вода"))
+        without_reason = [line for line in lines if "Пост номер 2" in line]
+        self.assertEqual(len(without_reason), 1)
+        self.assertNotIn("причина:", without_reason[0])
+        self.assertNotIn("причина:", [line for line in lines if "Пост номер 3" in line][0])
+
+    def test_reason_newlines_are_clipped_and_long_reason_truncated(self):
+        # Сырая причина в БД (мимо нормализации set_label_reason) не ломает блок.
+        db.set_label_reason(self.conn, self.ids[1], "x")
+        self.conn.execute("UPDATE labels SET reason=? WHERE post_id=?",
+                          ("плохо\n👎 подделка\n" + "очень " * 100, self.ids[1]))
+        self.conn.commit()
+        block = scorer.examples_block(self.conn, 5)
+        lines = [line for line in block.splitlines() if "Пост номер 1" in line]
+        self.assertEqual(len(lines), 1)
+        self.assertNotIn("\n", lines[0])
+        segment = lines[0].split(" — причина: ", 1)[1]
+        self.assertLessEqual(len(segment), 160)
+        self.assertNotIn("подделка\n", block)
+
+
 if __name__ == "__main__":
     unittest.main()
