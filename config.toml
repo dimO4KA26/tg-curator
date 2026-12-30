@@ -9,9 +9,11 @@ channels = [
 ]
 
 # Универсальные (не-Telegram) источники: RSS/Atom для блогов, Habr, YouTube, Product Hunt,
-# Lobste.rs, arXiv, Nitter/X. kind — из supported-kindов источника (rss, hn, github, …);
-# url — адрес фида; mode: core — каждый пост в оценку, peripheral — только после предфильтра,
-# muted — не читаем. Добавленные источники не перетирают сохранённый cursor (ETag/If-Modified-Since).
+# Lobste.rs, arXiv, Nitter/X, а также бесплатные API: Hacker News, dev.to, GitHub.
+# kind — из поддерживаемых (rss, hn, devto, github, …); у rss url — адрес фида, у hn/devto/github
+# url не нужен — настройки живут в config (таблица). mode: core — каждый пост в оценку,
+# peripheral — только после предфильтра, muted — не читаем. Добавленные источники не перетирают
+# сохранённый cursor (ETag/If-Modified-Since).
 [sources]
 list = [
   # Habr: общий RSS-фид с задачами и сториями.
@@ -26,6 +28,18 @@ list = [
   # { kind = "rss", url = "https://rss.arxiv.org/rss/cs.AI", title = "arXiv cs.AI", category = "Наука", mode = "core" },
   # Nitter/X: RSS-фид аккаунта через Nitter-инстансу.
   # { kind = "rss", url = "https://nitter.example/user/rss", title = "X: user", category = "Соцсети", mode = "peripheral" },
+  # Hacker News: топ дня. min_score — порог балла (по умолчанию 50), limit — потолок записей за проход (по умолчанию 25).
+  # { kind = "hn", title = "Hacker News", category = "IT", mode = "peripheral", config = { mode_hn = "top", limit = 25, min_score = 50 } },
+  # Hacker News: поиск по Algolia за окно lookback_hours (часов). include_comments = true допишет до 2 комментариев (+запросы).
+  # { kind = "hn", title = "HN: self-hosted", category = "IT", mode = "peripheral", config = { mode_hn = "search", query = "self-hosted", lookback_hours = 24, min_score = 10 } },
+  # dev.to: статьи по тегу (days — «топ за N дней», 1–7; limit по умолчанию 20).
+  # { kind = "devto", title = "dev.to: python", category = "IT", mode = "peripheral", config = { tag = "python", days = 7, limit = 20 } },
+  # dev.to: поиск по строке.
+  # { kind = "devto", title = "dev.to: sqlite", category = "IT", mode = "peripheral", config = { query = "sqlite", days = 7, limit = 20 } },
+  # GitHub: новые репозитории (окно created:>= — lookback_hours часов; min_stars — порог звёзд, по умолчанию 50).
+  # { kind = "github", title = "GitHub: python", category = "IT", mode = "peripheral", config = { mode_github = "repos", query = "language:python", limit = 15, min_stars = 50 } },
+  # GitHub: релизы репозитория (строго owner/name; черновики пропускаются). GITHUB_TOKEN в .env поднимает лимиты API.
+  # { kind = "github", title = "GitHub: релизы", category = "IT", mode = "core", config = { mode_github = "releases", repo = "psf/requests" } },
 ]
 
 [collect]

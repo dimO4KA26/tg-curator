@@ -1,6 +1,7 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
 """Настройки: config.toml (обычные) + .env (секреты). Секреты в код и в git не попадают."""
+import json
 import os
 import tempfile
 import time
@@ -32,6 +33,7 @@ class Source:
     title: str = ""
     category: str = "Общее"
     mode: str = "core"      # core | peripheral | muted
+    config_json: str = "{}"  # настройки адаптера (mode/query/min_score/…) как JSON: у hn/devto/github url может быть пуст
 
 
 @dataclass(frozen=True)
@@ -109,6 +111,28 @@ def load_env(path=None):
     return names
 
 
+def _source_config(entry, kind):
+    """[sources].config (или config_json) → dict: TOML-таблица либо JSON-строка.
+
+    У RSS источника этот ключ не нужен; у hn/devto/github он главный — там описаны
+    режим, запрос и пороги. Битая строка или не-объект — ошибка настройки, а не молчаливый {}.
+    """
+    raw = entry.get("config", entry.get("config_json"))
+    if raw is None:
+        return {}
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str):
+        try:
+            parsed = json.loads(raw) if raw.strip() else {}
+        except ValueError:
+            raise ConfigError(f"[sources]: у источника {kind!r} config не является JSON-объектом") from None
+        if not isinstance(parsed, dict):
+            raise ConfigError(f"[sources]: у источника {kind!r} config должен быть таблицей (объектом)")
+        return parsed
+    raise ConfigError(f"[sources]: у источника {kind!r} config должен быть таблицей TOML или JSON-строкой")
+
+
 def load(path=None, env=True):
     """Читает config.toml и подгружает .env из той же папки."""
     path = Path(path) if path else ROOT / "config.toml"
@@ -143,13 +167,21 @@ def load(path=None, env=True):
         if kind not in SOURCE_KINDS:
             raise ConfigError(f"[sources]: kind {kind!r} не из {SOURCE_KINDS}")
         url = str(s.get("url", "")).strip()
-        if not url:
-            raise ConfigError(f"[sources]: у источника {kind!r} нет url")
+        cfg = _source_config(s, kind)
+        if kind == "rss":
+            if not url:
+                raise ConfigError(f"[sources]: у источника {kind!r} нет url")
+        elif not url and not cfg:
+            # hn/devto/github и подобные живут на config_json: url пустой — это норма, config обязателен.
+            raise ConfigError(f"[sources]: у источника {kind!r} нет ни url, ни config — {kind!r} без url требует config")
+        title = str(s.get("title", "") or url)
+        if not url and not title:
+            raise ConfigError(f"[sources]: у источника {kind!r} без url нужен title — он станет внешним id")
         mode = s.get("mode", "core")
         if mode not in MODES:
-            raise ConfigError(f"[sources]: у источника {url} mode {mode!r} не из {MODES}")
-        sources.append(Source(kind, url, str(s.get("title", "") or url),
-                              str(s.get("category", "") or "Общее"), mode))
+            raise ConfigError(f"[sources]: у источника {url or title} mode {mode!r} не из {MODES}")
+        sources.append(Source(kind, url, title, str(s.get("category", "") or "Общее"), mode,
+                              json.dumps(cfg, ensure_ascii=False)))
 
     providers = []
     for p in llm.get("providers", []):
