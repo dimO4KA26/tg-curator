@@ -63,7 +63,7 @@ fewshot_per_side = 5          # сколько последних 👍 и 👎 �
 
 # Где живёт парсер. Нужен только мастеру первого входа и переноске кода с этого ПК.
 [vm]
-host = "141.147.12.54"
+host = "YOUR_VM_IP"
 user = "ubuntu"
-key = "~/.ssh/oracle-pai-os-new.key"
+key = "~/.ssh/your-vm.key"
 dir = "/home/ubuntu/tg-curator"
