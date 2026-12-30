@@ -1,0 +1,85 @@
+# -*- coding: utf-8 -*-
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from curator import config
+
+GOOD = """
+[telegram]
+channels = [
+  { id = "@news", mode = "core" },
+  { id = -100123, mode = "peripheral" },
+]
+[llm]
+providers = [ { name = "x", base_url = "https://x.example/v1/", model = "m", api_key_env = "X_KEY" } ]
+[digest]
+times = ["09:30"]
+[profile]
+interest = \"\"\"Меня интересуют мосты\"\"\"
+threshold = 7
+"""
+
+
+class ConfigTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        patcher = mock.patch.dict(os.environ, {}, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.addCleanup(self.tmp.cleanup)
+
+    def write(self, text=GOOD, env=""):
+        (self.dir / "config.toml").write_text(text, encoding="utf-8")
+        if env:
+            (self.dir / ".env").write_text(env, encoding="utf-8")
+
+    def test_reads_settings_and_defaults(self):
+        self.write()
+        st = config.load(self.dir / "config.toml")
+        self.assertEqual([c.id for c in st.channels], ["@news", "-100123"])
+        self.assertEqual([c.mode for c in st.channels], ["core", "peripheral"])
+        self.assertEqual(st.digest_times, ("09:30",))
+        self.assertEqual(st.collect_interval_min, 15)                         # значение по умолчанию
+        self.assertEqual((st.profile["threshold"], st.profile["interest"]), (7, "Меня интересуют мосты"))
+        self.assertEqual(st.providers[0].base_url, "https://x.example/v1")    # хвостовой слэш убран
+        self.assertEqual(st.db_path, self.dir / "data" / "curator.db")
+
+    def test_env_loads_and_only_names_are_reported(self):
+        self.write(env="# комментарий\nTELEGRAM_API_ID=12345\nTELEGRAM_API_HASH='abc def'\nX_KEY=\"k-1\"\n")
+        st = config.load(self.dir / "config.toml")
+        self.assertEqual(os.environ["TELEGRAM_API_HASH"], "abc def")
+        self.assertEqual(config.missing_secrets(st), ["TELEGRAM_BOT_TOKEN"])  # только имя, не значение
+        (self.dir / ".env").unlink()
+        os.environ["TELEGRAM_BOT_TOKEN"] = "t"
+        self.assertEqual(config.missing_secrets(config.load(self.dir / "config.toml", env=False)), [])
+
+    def test_env_does_not_override_environment(self):
+        self.write(env="TELEGRAM_API_ID=111\n")
+        os.environ["TELEGRAM_API_ID"] = "222"
+        config.load(self.dir / "config.toml")
+        self.assertEqual(os.environ["TELEGRAM_API_ID"], "222")
+
+    def test_bad_env_line_is_reported_with_number(self):
+        self.write(env="TELEGRAM_API_ID\n")
+        with self.assertRaisesRegex(config.ConfigError, "строка 1"):
+            config.load(self.dir / "config.toml")
+
+    def test_bad_mode_and_bad_time_are_rejected(self):
+        self.write(GOOD.replace('mode = "core"', 'mode = "loud"'))
+        with self.assertRaisesRegex(config.ConfigError, "loud"):
+            config.load(self.dir / "config.toml")
+        self.write(GOOD.replace('times = ["09:30"]', 'times = ["9 morning"]'))
+        with self.assertRaisesRegex(config.ConfigError, "9 morning"):
+            config.load(self.dir / "config.toml")
+
+    def test_missing_file(self):
+        with self.assertRaises(config.ConfigError):
+            config.load(self.dir / "nope.toml")
+
+
+if __name__ == "__main__":
+    unittest.main()

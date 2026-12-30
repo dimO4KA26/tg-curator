@@ -1,0 +1,49 @@
+# Черновик юнита. Ставится командой install (см. README) и только после явного «ок».
+# Смысл ограничений: при нехватке ресурсов страдает парсер, а не бот Personal AI OS.
+
+[Unit]
+Description=tg-curator — личная подборка из Telegram-каналов
+After=network-online.target
+Wants=network-online.target
+# Зависимостей от юнитов бота нет намеренно: наш сервис не должен их трогать ни при запуске, ни при остановке
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/home/ubuntu/tg-curator
+ExecStart=/home/ubuntu/tg-curator/.venv/bin/python -m curator run
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONIOENCODING=utf-8
+Restart=on-failure
+RestartSec=60
+
+# Память: выше 200 МБ ядро отжимает память у парсера, выше 300 МБ — убивает его.
+MemoryAccounting=yes
+MemoryHigh=200M
+MemoryMax=300M
+MemorySwapMax=100M
+# При нехватке памяти ОС убивает первым этот процесс (у остальных служб значение 0).
+OOMScoreAdjust=700
+OOMPolicy=stop
+
+# CPU: доля 20 против 100 по умолчанию у остальных и жёсткий потолок 30% одного потока.
+CPUAccounting=yes
+CPUWeight=20
+CPUQuota=30%
+Nice=10
+
+# Диск: работаем, только когда никто не просит.
+IOSchedulingClass=idle
+IOWeight=20
+
+# Ничего не слушает, только исходящие соединения. Файлы — только в своей папке.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/ubuntu/tg-curator
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

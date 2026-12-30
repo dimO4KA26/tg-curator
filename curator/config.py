@@ -1,0 +1,186 @@
+#!/usr/bin/env python
+# -*- coding: utf-8 -*-
+"""Настройки: config.toml (обычные) + .env (секреты). Секреты в код и в git не попадают."""
+import os
+import time
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+MODES = ("core", "peripheral", "muted")
+BASE_SECRETS = ("TELEGRAM_API_ID", "TELEGRAM_API_HASH", "TELEGRAM_BOT_TOKEN")
+
+
+class ConfigError(Exception):
+    """В настройках чего-то не хватает — текст объясняет, чего именно."""
+
+
+@dataclass(frozen=True)
+class Channel:
+    id: str                 # "@username" или числовой id (-100…)
+    mode: str = "core"      # core | peripheral | muted
+
+
+@dataclass(frozen=True)
+class Provider:
+    name: str
+    base_url: str
+    model: str
+    api_key_env: str        # имя переменной в .env, не сам ключ
+
+
+@dataclass(frozen=True)
+class Settings:
+    root: Path
+    db_path: Path
+    session_path: Path
+    channels: tuple
+    collect_interval_min: int
+    initial_history_hours: int
+    max_posts_per_run: int
+    min_chars: int
+    exclude_regex: tuple
+    batch_size: int
+    score_hours: int
+    max_chars_per_post: int
+    request_timeout_s: int
+    providers: tuple
+    digest_times: tuple
+    timezone: str
+    lookback_hours: int
+    max_items: int
+    max_items_per_topic: int
+    borderline_items: int
+    fewshot_per_side: int
+    profile: dict
+    vm_host: str
+    vm_user: str
+    vm_key: str
+    vm_dir: str
+
+
+def load_env(path=None):
+    """KEY=VALUE из .env → окружение. Уже заданные переменные не перезаписывает. Возвращает имена переменных."""
+    path = Path(path) if path else ROOT / ".env"
+    if not path.exists():
+        return []
+    names = []
+    for n, raw in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        key, sep, value = line.partition("=")
+        key, value = key.strip(), value.strip()
+        if not sep or not key.isidentifier():
+            raise ConfigError(f"{path.name}, строка {n}: ожидалось ИМЯ=ЗНАЧЕНИЕ")
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        names.append(key)
+        os.environ.setdefault(key, value)
+    return names
+
+
+def load(path=None, env=True):
+    """Читает config.toml и подгружает .env из той же папки."""
+    path = Path(path) if path else ROOT / "config.toml"
+    if not path.exists():
+        raise ConfigError(f"нет файла настроек {path}")
+    try:
+        with open(path, "rb") as f:
+            raw = tomllib.load(f)
+    except tomllib.TOMLDecodeError as e:
+        raise ConfigError(f"ошибка в {path.name}: {e}") from None
+    if env:
+        load_env(path.parent / ".env")
+
+    tg, col, pre = raw.get("telegram", {}), raw.get("collect", {}), raw.get("prefilter", {})
+    llm, dig, fb, prof = raw.get("llm", {}), raw.get("digest", {}), raw.get("feedback", {}), raw.get("profile", {})
+
+    channels = []
+    for c in tg.get("channels", []):
+        if "id" not in c:
+            raise ConfigError("[telegram].channels: у канала нет id")
+        mode = c.get("mode", "core")
+        if mode not in MODES:
+            raise ConfigError(f"канал {c['id']}: mode {mode!r} не из {MODES}")
+        channels.append(Channel(str(c["id"]), mode))
+
+    providers = []
+    for p in llm.get("providers", []):
+        missing = [k for k in ("name", "base_url", "model", "api_key_env") if not p.get(k)]
+        if missing:
+            raise ConfigError(f"[llm].providers: у провайдера не хватает {', '.join(missing)}")
+        providers.append(Provider(p["name"], p["base_url"].rstrip("/"), p["model"], p["api_key_env"]))
+
+    times = [str(t) for t in dig.get("times", ["09:00", "20:00"])]
+    for t in times:
+        try:
+            time.strptime(t, "%H:%M")
+        except ValueError:
+            raise ConfigError(f"[digest].times: {t!r} — ожидалось ЧЧ:ММ") from None
+
+    home = path.parent
+    return Settings(
+        root=home,
+        db_path=home / "data" / "curator.db",
+        session_path=home / "sessions" / "curator.session",
+        channels=tuple(channels),
+        collect_interval_min=col.get("interval_min", 15),
+        initial_history_hours=col.get("initial_history_hours", 24),
+        max_posts_per_run=col.get("max_posts_per_run", 200),
+        min_chars=pre.get("min_chars", 80),
+        exclude_regex=tuple(pre.get("exclude_regex", [])),
+        batch_size=llm.get("batch_size", 25),
+        score_hours=llm.get("score_hours", 24),
+        max_chars_per_post=llm.get("max_chars_per_post", 900),
+        request_timeout_s=llm.get("request_timeout_s", 120),
+        providers=tuple(providers),
+        digest_times=tuple(times),
+        timezone=dig.get("timezone", "UTC"),
+        lookback_hours=dig.get("lookback_hours", 24),
+        max_items=dig.get("max_items", 20),
+        max_items_per_topic=dig.get("max_items_per_topic", 6),
+        borderline_items=dig.get("borderline_items", 3),
+        fewshot_per_side=fb.get("fewshot_per_side", 5),
+        profile={"interest": prof.get("interest", "").strip(),
+                 "include_kw": list(prof.get("include_kw", [])),
+                 "exclude_kw": list(prof.get("exclude_kw", [])),
+                 "threshold": prof.get("threshold", 6)},
+        vm_host=raw.get("vm", {}).get("host", ""),
+        vm_user=raw.get("vm", {}).get("user", "ubuntu"),
+        vm_key=raw.get("vm", {}).get("key", ""),
+        vm_dir=raw.get("vm", {}).get("dir", ""),
+    )
+
+
+def missing_secrets(st):
+    """Имена переменных, которых нет в окружении. Сами значения не показывает никогда."""
+    names = list(BASE_SECRETS) + [p.api_key_env for p in st.providers]
+    return sorted({n for n in names if not os.environ.get(n, "").strip()})
+
+
+def write_env(path, values):
+    """Записывает в .env только переданные переменные, остальное сохраняя. Пустое значение = убрать.
+    Файл всегда получается с правами 600 и с LF-переносами (CRLF ломает ключи при чтении из shell)."""
+    for key, value in values.items():
+        if not key.isidentifier() or "\n" in value or "\r" in value:
+            raise ConfigError(f".env: недопустимая переменная {key!r}")
+    path = Path(path)
+    lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+    out, done = [], set()
+    for raw in lines:
+        key = raw.partition("=")[0].strip()
+        if key in values:
+            if key in done or values[key] == "":
+                continue
+            out.append(f"{key}={values[key]}")
+            done.add(key)
+        else:
+            out.append(raw)
+    out += [f"{k}={v}" for k, v in values.items() if k not in done and v != ""]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write("\n".join(out) + "\n")
+    path.chmod(0o600)
+    return path

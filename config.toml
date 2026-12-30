@@ -1,0 +1,69 @@
+# Настройки tg-curator. Секреты сюда не пишем: они лежат в .env рядом с этим файлом (см. .env.example).
+
+[telegram]
+# Какие каналы читать: "@username" или числовой id (-100…). Список своих диалогов с id
+# покажет команда login (шаг 2). mode: core — каждый пост идёт в оценку,
+# peripheral — только прошедшие предфильтр, muted — не читаем.
+channels = [
+  # { id = "@username", mode = "core" },
+]
+
+[collect]
+interval_min = 15             # как часто забирать новые посты
+initial_history_hours = 24    # насколько далеко назад читать при первом запуске
+max_posts_per_run = 200       # потолок постов с одного канала за один проход
+
+[prefilter]
+min_chars = 80                # короче — отбрасываем (для peripheral-каналов)
+exclude_regex = [
+  '(?i)#реклама\b',
+  '(?i)\bпромокод\b',
+]
+
+[llm]
+batch_size = 25               # постов в одном запросе: бесплатные лимиты считают запросы, а не посты
+score_hours = 24              # оцениваем посты за последние сутки; старше — не тратим на них лимиты
+max_chars_per_post = 900      # длиннее — обрезаем
+request_timeout_s = 120
+# Провайдеры пробуются по порядку; у каждого должен быть OpenAI-совместимый endpoint.
+# api_key_env — имя переменной в .env. Модель и base_url сверяем с официальной страницей провайдера.
+providers = [
+  # Один ключ Google, но у каждой модели на бесплатном уровне отдельная квота (у flash-lite — 500 запросов
+  # в сутки; 27.12.2026 она была исчерпана чем-то ещё на этом ключе). Поэтому идём по цепочке: исчерпана первая
+  # модель — пробуем следующую. Все три проверены с VM 27.12.2026.
+  { name = "google-3.1", base_url = "https://generativelanguage.googleapis.com/v1beta/openai", model = "gemini-3.1-flash-lite", api_key_env = "GOOGLE_API_KEY" },
+  { name = "google-3", base_url = "https://generativelanguage.googleapis.com/v1beta/openai", model = "gemini-3-flash-preview", api_key_env = "GOOGLE_API_KEY" },
+  { name = "google-3.5", base_url = "https://generativelanguage.googleapis.com/v1beta/openai", model = "gemini-3.5-flash-lite", api_key_env = "GOOGLE_API_KEY" },
+  # Другие провайдеры добавим, когда появятся ключи (Groq: модель openai/gpt-oss-120b была в бесплатном плане 27.12.2026):
+  # { name = "groq", base_url = "https://api.groq.com/openai/v1", model = "openai/gpt-oss-120b", api_key_env = "GROQ_API_KEY" },
+  # { name = "openrouter", base_url = "https://openrouter.ai/api/v1", model = "...:free", api_key_env = "OPENROUTER_API_KEY" },
+]
+
+[digest]
+times = ["09:00", "20:00"]
+timezone = "Europe/Chisinau"  # часовой пояс этого ПК (UTC+2); VM работает в UTC, расписание считается по этой зоне
+max_items = 20                # постов в одном выпуске
+lookback_hours = 24           # берём посты за последние сутки; показанное не повторяется
+max_items_per_topic = 6       # чтобы одна тема не заняла весь выпуск
+borderline_items = 3          # сколько спорных постов показывать с меткой «не уверен»
+
+# Стартовый профиль интересов. Дальше он живёт в базе и меняется по 👍/👎; тут только первая версия.
+[profile]
+threshold = 7                 # минимальный балл (0–10) для основного списка; 5–6 попадают в «не уверен»
+include_kw = []
+exclude_kw = []
+interest = """
+Опиши здесь, что тебе действительно нужно и что считать шумом. Например:
+Нужно: Python и автоматизация, self-hosted, инструменты для заметок, ...)
+Шум: крипта, политика, мемчики, реклама курсов, ...
+"""
+
+[feedback]
+fewshot_per_side = 5          # сколько последних 👍 и 👎 попадает в промпт как примеры
+
+# Где живёт парсер. Нужен только мастеру первого входа и переноске кода с этого ПК.
+[vm]
+host = "141.147.12.54"
+user = "ubuntu"
+key = "~/.ssh/oracle-pai-os-new.key"
+dir = "/home/ubuntu/tg-curator"
