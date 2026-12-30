@@ -1,10 +1,22 @@
 #!/usr/bin/env python
 # -*- coding: utf-8 -*-
-"""SQLite: каналы, посты, оценки, метки 👍/👎 и версии профиля интересов."""
+"""SQLite: Telegram-каналы, универсальные источники, посты, оценки и фидбек.
+
+Старый слой ``channels`` намеренно остаётся: Telegram-сборщик и все старые команды
+работают с ним как раньше. ``sources`` — общий слой поверх него, поэтому новые
+источники могут хранить посты без искусственного Telegram-канала.
+"""
+import hashlib
 import json
 import sqlite3
 import time
+from collections.abc import Mapping
+from datetime import datetime
 from pathlib import Path
+
+MODES = ("core", "peripheral", "muted")
+SOURCE_KINDS = ("telegram", "rss", "hn", "github", "devto", "reddit", "x", "tavily")
+DEFAULT_CATEGORY = "Общее"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS channels (
@@ -16,10 +28,38 @@ CREATE TABLE IF NOT EXISTS channels (
     added_at    INTEGER NOT NULL
 );
 
+-- Универсальный источник. Telegram-каналы зеркалируются сюда при открытии базы.
+CREATE TABLE IF NOT EXISTS sources (
+    id          INTEGER PRIMARY KEY,
+    kind        TEXT NOT NULL CHECK (kind IN ('telegram', 'rss', 'hn', 'github', 'devto', 'reddit', 'x', 'tavily')),
+    external_id TEXT NOT NULL,
+    title       TEXT NOT NULL,
+    url         TEXT NOT NULL DEFAULT '',
+    category    TEXT NOT NULL DEFAULT 'Общее',
+    mode        TEXT NOT NULL DEFAULT 'core' CHECK (mode IN ('core', 'peripheral', 'muted')),
+    cursor      TEXT NOT NULL DEFAULT '',
+    config_json TEXT NOT NULL DEFAULT '{}',
+    added_at    INTEGER NOT NULL,
+    UNIQUE(kind, external_id)
+);
+
+-- Отдельное состояние для временно неисправных источников и внешних сервисов.
+CREATE TABLE IF NOT EXISTS source_health (
+    scope          TEXT NOT NULL,
+    target         TEXT NOT NULL,
+    cooldown_until INTEGER NOT NULL DEFAULT 0,
+    fail_count     INTEGER NOT NULL DEFAULT 0,
+    last_status    INTEGER NOT NULL DEFAULT 0,
+    last_error     TEXT NOT NULL DEFAULT '',
+    updated_at     INTEGER NOT NULL,
+    PRIMARY KEY(scope, target)
+);
+
 CREATE TABLE IF NOT EXISTS posts (
     id         INTEGER PRIMARY KEY,
-    channel_id INTEGER NOT NULL REFERENCES channels(id),
-    msg_id     INTEGER NOT NULL,                  -- номер поста в канале
+    -- В новых базах NULL у не-Telegram поста; старый столбец сохраняем для всего Telegram-кода.
+    channel_id INTEGER REFERENCES channels(id),
+    msg_id     INTEGER NOT NULL,                  -- номер поста в канале или стабильный id записи источника
     date       INTEGER NOT NULL,                  -- unix time
     text       TEXT NOT NULL DEFAULT '',
     has_media  INTEGER NOT NULL DEFAULT 0,
@@ -27,6 +67,8 @@ CREATE TABLE IF NOT EXISTS posts (
     fwd_from   TEXT NOT NULL DEFAULT '',          -- откуда репост
     link       TEXT NOT NULL DEFAULT '',
     text_hash  TEXT NOT NULL DEFAULT '',          -- '' у постов без текста
+    source_id  INTEGER,
+    category   TEXT NOT NULL DEFAULT 'Общее',
     created_at INTEGER NOT NULL,
     UNIQUE (channel_id, msg_id)
 );
@@ -85,10 +127,124 @@ CREATE UNIQUE INDEX IF NOT EXISTS digest_items_unique ON digest_items(digest_id,
 """
 
 
+def now():
+    return int(time.time())
+
+
+def _table_exists(conn, name):
+    return conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
+
+
+def _table_info(conn, name):
+    return {row["name"]: row for row in conn.execute(f"PRAGMA table_info({name})").fetchall()}
+
+
+def _ensure_post_columns(conn):
+    """Добавляет колонки в базы до универсальных источников.
+
+    ``ALTER TABLE`` здесь намеренный: это безопасно для живой SQLite-базы и можно
+    повторять при каждом открытии. Для возможности хранить не-Telegram записи один
+    раз ослабляем старое NOT NULL у ``channel_id``; сами данные и id при этом копируются
+    без изменений.
+    """
+    cols = _table_info(conn, "posts")
+    if "source_id" not in cols:
+        conn.execute("ALTER TABLE posts ADD COLUMN source_id INTEGER")
+    if "category" not in cols:
+        conn.execute("ALTER TABLE posts ADD COLUMN category TEXT NOT NULL DEFAULT 'Общее'")
+    cols = _table_info(conn, "posts")
+    if cols.get("channel_id") and cols["channel_id"]["notnull"]:
+        _rebuild_posts_with_nullable_channel(conn)
+
+
+def _rebuild_posts_with_nullable_channel(conn):
+    """Старый ``posts.channel_id`` был NOT NULL. SQLite не умеет снять это через ALTER,
+    поэтому аккуратно пересоздаём только таблицу постов, сохраняя все строки и id.
+
+    Дочерние таблицы продолжают ссылаться на имя ``posts``: исходную таблицу не
+    переименовываем, а заменяем внутри транзакции с временно выключенной проверкой FK.
+    """
+    conn.commit()                              # PRAGMA foreign_keys нельзя менять внутри транзакции
+    conn.execute("PRAGMA foreign_keys=OFF")
+    try:
+        conn.execute("BEGIN")
+        conn.execute("""
+            CREATE TABLE posts__source_migration (
+                id         INTEGER PRIMARY KEY,
+                channel_id INTEGER REFERENCES channels(id),
+                msg_id     INTEGER NOT NULL,
+                date       INTEGER NOT NULL,
+                text       TEXT NOT NULL DEFAULT '',
+                has_media  INTEGER NOT NULL DEFAULT 0,
+                media_type TEXT NOT NULL DEFAULT '',
+                fwd_from   TEXT NOT NULL DEFAULT '',
+                link       TEXT NOT NULL DEFAULT '',
+                text_hash  TEXT NOT NULL DEFAULT '',
+                source_id  INTEGER,
+                category   TEXT NOT NULL DEFAULT 'Общее',
+                created_at INTEGER NOT NULL,
+                UNIQUE (channel_id, msg_id)
+            )
+        """)
+        conn.execute("""
+            INSERT INTO posts__source_migration
+              (id, channel_id, msg_id, date, text, has_media, media_type, fwd_from, link, text_hash,
+               source_id, category, created_at)
+            SELECT id, channel_id, msg_id, date, text, has_media, media_type, fwd_from, link, text_hash,
+                   source_id, category, created_at
+            FROM posts
+        """)
+        conn.execute("DROP TABLE posts")
+        conn.execute("ALTER TABLE posts__source_migration RENAME TO posts")
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+    finally:
+        conn.execute("PRAGMA foreign_keys=ON")
+
+
+def _ensure_post_indexes(conn):
+    # ``posts_source_msg`` даёт idempotency для записей без channel_id: UNIQUE с NULL
+    # в SQLite иначе разрешил бы бесконечное число одинаковых строк.
+    conn.execute("CREATE INDEX IF NOT EXISTS posts_date ON posts(date)")
+    conn.execute("CREATE INDEX IF NOT EXISTS posts_hash ON posts(text_hash)")
+    conn.execute("CREATE INDEX IF NOT EXISTS posts_source_id ON posts(source_id)")
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS posts_source_msg ON posts(source_id, msg_id) "
+                 "WHERE source_id IS NOT NULL")
+
+
+def _backfill_telegram_sources(conn):
+    """Зеркалирует старые каналы в sources и связывает уже накопленные посты.
+
+    INSERT OR IGNORE не перезаписывает вручную выбранные category/mode универсального
+    источника, поэтому повторный запуск миграции безопасен.
+    """
+    conn.execute("""
+        INSERT OR IGNORE INTO sources
+          (kind, external_id, title, url, category, mode, cursor, config_json, added_at)
+        SELECT 'telegram', CAST(id AS TEXT), title, '', ?, mode, CAST(last_msg_id AS TEXT), '{}', added_at
+        FROM channels
+    """, (DEFAULT_CATEGORY,))
+    conn.execute("""
+        UPDATE posts
+        SET source_id=(SELECT s.id FROM sources s
+                       WHERE s.kind='telegram' AND s.external_id=CAST(posts.channel_id AS TEXT))
+        WHERE source_id IS NULL AND channel_id IS NOT NULL
+    """)
+    conn.execute("UPDATE posts SET category=? WHERE category IS NULL OR category=''", (DEFAULT_CATEGORY,))
+
+
+def _migrate_schema(conn):
+    _ensure_post_columns(conn)
+    _ensure_post_indexes(conn)
+    _backfill_telegram_sources(conn)
+
+
 def dedupe_digest_items(conn):
     """Для старых баз: убирает повторные строки (digest_id, post_id), оставляя самую первую.
     Возвращает число пар, в которых были дубли."""
-    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='digest_items'").fetchone() is None:
+    if not _table_exists(conn, "digest_items"):
         return 0
     dupes = conn.execute("SELECT digest_id, post_id FROM digest_items "
                          "GROUP BY digest_id, post_id HAVING COUNT(*) > 1").fetchall()
@@ -101,12 +257,8 @@ def dedupe_digest_items(conn):
     return len(dupes)
 
 
-def now():
-    return int(time.time())
-
-
 def connect(path):
-    """Открывает базу (создаёт при первом запуске) и применяет схему."""
+    """Открывает базу (создаёт при первом запуске), применяет схему и мягкие миграции."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(path), timeout=30)
@@ -122,12 +274,129 @@ def connect(path):
         conn.rollback()
         dedupe_digest_items(conn)
         conn.executescript(SCHEMA)
+    _migrate_schema(conn)
     conn.commit()
     return conn
 
 
+def _validate_mode(mode):
+    if mode not in MODES:
+        raise ValueError(f"mode должен быть одним из {MODES}, а не {mode!r}")
+
+
+def _validate_kind(kind):
+    if kind not in SOURCE_KINDS:
+        raise ValueError(f"kind должен быть одним из {SOURCE_KINDS}, а не {kind!r}")
+
+
+def _config_json(value):
+    if isinstance(value, str):
+        return value
+    return json.dumps({} if value is None else value, ensure_ascii=False)
+
+
+def _source_row(conn, source_id):
+    return conn.execute("SELECT * FROM sources WHERE id=?", (source_id,)).fetchone()
+
+
+def upsert_source(conn, kind, external_id, title=None, url=None, category=None, mode=None, cursor=None, config_json=None):
+    """Создаёт или точечно обновляет источник и возвращает его integer id.
+
+    У полей со значением ``None`` при обновлении сохраняется прежнее значение. Так
+    сборщик может двигать только cursor, не затирая вручную заданную категорию.
+    ``config_json`` принимает готовую JSON-строку либо обычный сериализуемый объект.
+    """
+    kind = str(kind or "").strip().lower()
+    external_id = str(external_id if external_id is not None else "").strip()
+    _validate_kind(kind)
+    if not external_id:
+        raise ValueError("external_id источника не может быть пустым")
+    if mode is not None:
+        _validate_mode(mode)
+    existing = conn.execute("SELECT * FROM sources WHERE kind=? AND external_id=?", (kind, external_id)).fetchone()
+    if existing is None:
+        cur = conn.execute(
+            "INSERT INTO sources (kind, external_id, title, url, category, mode, cursor, config_json, added_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?)",
+            (kind, external_id, str(title or external_id), "" if url is None else str(url),
+             str(category or DEFAULT_CATEGORY), mode or "core", "" if cursor is None else str(cursor),
+             _config_json(config_json), now()))
+        source_id = cur.lastrowid
+    else:
+        sets, args = [], []
+        for column, value in (("title", title), ("url", url), ("category", category),
+                              ("mode", mode), ("cursor", cursor)):
+            if value is not None:
+                sets.append(f"{column}=?")
+                args.append(str(value) if column != "mode" else value)
+        if config_json is not None:
+            sets.append("config_json=?")
+            args.append(_config_json(config_json))
+        if sets:
+            conn.execute(f"UPDATE sources SET {', '.join(sets)} WHERE id=?", [*args, existing["id"]])
+        source_id = existing["id"]
+    conn.commit()
+    return source_id
+
+
+def sources(conn, kinds=None, modes=None, category=None):
+    """Источники с необязательными фильтрами по kind, mode и точной категории."""
+    sql, where, args = "SELECT * FROM sources", [], []
+    for column, values in (("kind", kinds), ("mode", modes)):
+        if values:
+            if isinstance(values, str):
+                values = (values,)
+            values = tuple(values)
+            where.append(f"{column} IN ({','.join('?' for _ in values)})")
+            args.extend(values)
+    if category is not None:
+        where.append("category=?")
+        args.append(category)
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    return conn.execute(sql + " ORDER BY title COLLATE NOCASE, id", args).fetchall()
+
+
+def categories(conn):
+    """Отсортированные названия категорий, используемых источниками."""
+    return [row[0] for row in conn.execute(
+        "SELECT DISTINCT category FROM sources WHERE category != '' ORDER BY category COLLATE NOCASE").fetchall()]
+
+
+def set_source_cursor(conn, source_id, cursor):
+    """Ставит курсор источника (он не обязательно числовой, поэтому не сравнивается)."""
+    conn.execute("UPDATE sources SET cursor=? WHERE id=?", ("" if cursor is None else str(cursor), source_id))
+    conn.commit()
+
+
+def set_source_mode(conn, source_id, mode):
+    _validate_mode(mode)
+    conn.execute("UPDATE sources SET mode=? WHERE id=?", (mode, source_id))
+    conn.commit()
+
+
+def set_source_category(conn, source_id, category):
+    conn.execute("UPDATE sources SET category=? WHERE id=?", (str(category or DEFAULT_CATEGORY), source_id))
+    conn.commit()
+
+
+def _ensure_telegram_source(conn, channel):
+    """Синхронизирует техническое зеркало Telegram-канала без отдельного commit."""
+    external_id = str(channel["id"])
+    conn.execute("""
+        INSERT INTO sources (kind, external_id, title, url, category, mode, cursor, config_json, added_at)
+        VALUES ('telegram', ?, ?, '', ?, ?, ?, '{}', ?)
+        ON CONFLICT(kind, external_id) DO UPDATE SET
+            title=excluded.title, mode=excluded.mode, cursor=excluded.cursor
+    """, (external_id, channel["title"], DEFAULT_CATEGORY, channel["mode"],
+          str(channel["last_msg_id"]), channel["added_at"]))
+    return conn.execute("SELECT id, category FROM sources WHERE kind='telegram' AND external_id=?", (external_id,)).fetchone()
+
+
 def upsert_channel(conn, tg_id, title=None, username=None, mode=None):
     """Регистрирует канал, если его ещё нет, и обновляет только переданные поля. Возвращает id канала."""
+    if mode is not None:
+        _validate_mode(mode)
     conn.execute("INSERT INTO channels (id, title, added_at) VALUES (?, ?, ?) "
                  "ON CONFLICT(id) DO NOTHING", (tg_id, title or str(tg_id), now()))
     sets, args = [], []
@@ -142,6 +411,8 @@ def upsert_channel(conn, tg_id, title=None, username=None, mode=None):
         args.append(mode)
     if sets:
         conn.execute(f"UPDATE channels SET {', '.join(sets)} WHERE id=?", [*args, tg_id])
+    channel = conn.execute("SELECT * FROM channels WHERE id=?", (tg_id,)).fetchone()
+    _ensure_telegram_source(conn, channel)
     conn.commit()
     return tg_id
 
@@ -150,14 +421,20 @@ def channels(conn, modes=None):
     """Каналы в базе; modes ограничивает выбор, например ('core', 'peripheral')."""
     sql, args = "SELECT * FROM channels", []
     if modes:
-        sql += f" WHERE mode IN ({','.join('?' * len(modes))})"
+        if isinstance(modes, str):
+            modes = (modes,)
+        sql += f" WHERE mode IN ({','.join('?' for _ in modes)})"
         args = list(modes)
     return conn.execute(sql + " ORDER BY title", args).fetchall()
 
 
 def set_mode(conn, channel_id, mode):
-    """Меняет режим одного канала (core / peripheral / muted)."""
+    """Меняет режим одного канала (core / peripheral / muted) и его Telegram-source."""
+    _validate_mode(mode)
     conn.execute("UPDATE channels SET mode=? WHERE id=?", (mode, channel_id))
+    channel = conn.execute("SELECT * FROM channels WHERE id=?", (channel_id,)).fetchone()
+    if channel is not None:
+        _ensure_telegram_source(conn, channel)
     conn.commit()
 
 
@@ -167,22 +444,163 @@ def last_msg_id(conn, channel_id):
 
 
 def set_last_msg_id(conn, channel_id, msg_id):
-    """Сдвигает отметку только вперёд."""
+    """Сдвигает отметку только вперёд и синхронизирует cursor Telegram-источника."""
     conn.execute("UPDATE channels SET last_msg_id=MAX(last_msg_id, ?) WHERE id=?", (msg_id, channel_id))
+    channel = conn.execute("SELECT * FROM channels WHERE id=?", (channel_id,)).fetchone()
+    if channel is not None:
+        _ensure_telegram_source(conn, channel)
     conn.commit()
 
 
 def add_posts(conn, items):
-    """items: [(post, text_hash), …] одной транзакцией. Возвращает число новых; повторы не считаются."""
+    """items: [(post, text_hash), …] одной транзакцией. Возвращает число новых; повторы не считаются.
+
+    Старый Telegram API сохранён полностью; новые записи дополнительно получают source_id
+    соответствующего зеркального Telegram-источника.
+    """
+    items = list(items)
     if not items:
         return 0
-    rows = [(p.channel_id, p.msg_id, p.date, p.text, int(p.has_media), p.media_type, p.fwd_from, p.link,
-             h, now()) for p, h in items]
-    cur = conn.executemany(
+    source_data = {}
+    for channel_id in {p.channel_id for p, _ in items}:
+        channel = conn.execute("SELECT * FROM channels WHERE id=?", (channel_id,)).fetchone()
+        if channel is not None:
+            source = conn.execute("SELECT id, category FROM sources WHERE kind='telegram' AND external_id=?",
+                                  (str(channel_id),)).fetchone()
+            if source is None:
+                source = _ensure_telegram_source(conn, channel)
+            source_data[channel_id] = (source["id"], source["category"])
+    rows = [
+        (p.channel_id, p.msg_id, p.date, p.text, int(p.has_media), p.media_type, p.fwd_from, p.link,
+         h, source_data.get(p.channel_id, (None, DEFAULT_CATEGORY))[0],
+         source_data.get(p.channel_id, (None, DEFAULT_CATEGORY))[1], now())
+        for p, h in items
+    ]
+    before = conn.total_changes
+    conn.executemany(
         "INSERT OR IGNORE INTO posts (channel_id, msg_id, date, text, has_media, media_type, fwd_from, link, "
-        "text_hash, created_at) VALUES (?,?,?,?,?,?,?,?,?,?)", rows)
+        "text_hash, source_id, category, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+    inserted = conn.total_changes - before
     conn.commit()
-    return cur.rowcount
+    return inserted
+
+
+def _item_value(item, *names, default=None):
+    """Берёт поле из dict/sqlite.Row/объекта. Небольшая гибкость удобна для будущих collectors."""
+    if isinstance(item, Mapping):
+        for name in names:
+            if name in item:
+                return item[name]
+    else:
+        # sqlite3.Row не является Mapping во всех версиях Python.
+        keys = getattr(item, "keys", None)
+        if callable(keys):
+            available = set(keys())
+            for name in names:
+                if name in available:
+                    return item[name]
+        for name in names:
+            if hasattr(item, name):
+                return getattr(item, name)
+    return default
+
+
+def _source_msg_id(value):
+    """SQLite posts.msg_id остаётся INTEGER; строковый GUID превращаем в стабильный 63-bit id."""
+    try:
+        parsed = int(value)
+        if -(1 << 63) <= parsed < (1 << 63):
+            return parsed
+    except (TypeError, ValueError):
+        pass
+    digest = hashlib.sha256(str(value).encode("utf-8", "replace")).digest()
+    result = int.from_bytes(digest[:8], "big") & ((1 << 63) - 1)
+    return result or 1
+
+
+def _item_timestamp(value):
+    if value is None:
+        return now()
+    if isinstance(value, datetime):
+        return int(value.timestamp())
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        try:
+            return int(datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp())
+        except ValueError:
+            return now()
+
+
+def _source_post_row(item, source, source_id, channel_id=None):
+    """Один универсальный item → строка posts.
+
+    Поддерживаются словари/объекты с msg_id (или id/external_id/guid), date, text,
+    link и необязательными media полями. Для краткого tuple допустим порядок
+    (msg_id, date, text, link[, text_hash]).
+    """
+    hash_override = None
+    if isinstance(item, (tuple, list)) and not isinstance(item, (str, bytes)):
+        values = list(item)
+        # Удобный аналог старого add_posts: (item, text_hash).
+        if len(values) == 2 and (isinstance(values[0], Mapping) or hasattr(values[0], "msg_id")):
+            item, hash_override = values
+        else:
+            item = {
+                "msg_id": values[0] if len(values) > 0 else None,
+                "date": values[1] if len(values) > 1 else None,
+                "text": values[2] if len(values) > 2 else "",
+                "link": values[3] if len(values) > 3 else "",
+                "text_hash": values[4] if len(values) > 4 else "",
+            }
+    link = _item_value(item, "link", "url", default="") or ""
+    text = _item_value(item, "text", default=None)
+    if text is None:
+        text = _item_value(item, "summary", "title", default="")
+    date = _item_timestamp(_item_value(item, "date", "published_at", "created_at", "timestamp"))
+    external = _item_value(item, "msg_id", "external_id", "guid", "item_id", "id", default=None)
+    if external is None or external == "":
+        external = link or f"{date}:{text}"
+    return (
+        channel_id, _source_msg_id(external), date, str(text or ""),
+        int(bool(_item_value(item, "has_media", default=False))),
+        str(_item_value(item, "media_type", default="") or ""),
+        str(_item_value(item, "fwd_from", default="") or ""), str(link),
+        str(_item_value(item, "text_hash", "hash", default=hash_override) or hash_override or ""), source_id,
+        str(_item_value(item, "category", default=None) or source["category"] or DEFAULT_CATEGORY), now(),
+    )
+
+
+def add_source_posts(conn, source_id, items):
+    """Добавляет записи универсального источника и возвращает число действительно новых.
+
+    У не-Telegram источника channel_id остаётся NULL. Уникальность обеспечивается
+    (source_id, msg_id), поэтому повторный RSS/HTTP проход безопасен и не зависит от
+    поведения NULL в старом UNIQUE(channel_id, msg_id).
+    """
+    items = list(items)
+    if not items:
+        return 0
+    source = _source_row(conn, source_id)
+    if source is None:
+        raise ValueError(f"источник {source_id!r} не найден")
+    source_for_rows = dict(source)               # sqlite.Row неизменяем
+    channel_id = None
+    if source_for_rows["kind"] == "telegram":
+        try:
+            candidate = int(source_for_rows["external_id"])
+        except (TypeError, ValueError):
+            candidate = None
+        if candidate is not None and conn.execute("SELECT 1 FROM channels WHERE id=?", (candidate,)).fetchone():
+            channel_id = candidate
+    rows = [_source_post_row(item, source_for_rows, source_id, channel_id=channel_id) for item in items]
+    before = conn.total_changes
+    conn.executemany(
+        "INSERT OR IGNORE INTO posts (channel_id, msg_id, date, text, has_media, media_type, fwd_from, link, "
+        "text_hash, source_id, category, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+    inserted = conn.total_changes - before
+    conn.commit()
+    return inserted
 
 
 def duplicate_of(conn, text_hash):
@@ -193,13 +611,32 @@ def duplicate_of(conn, text_hash):
                         (text_hash,)).fetchone()
 
 
+# Во всех читателях постов используем LEFT JOIN: старые записи с одним channel_id и
+# новые записи с одним source_id живут рядом. category источника заменяет дефолтное
+# «Общее» у поста, но явная индивидуальная категория поста остаётся сильнее.
+_POST_COLUMNS = """
+    p.id, p.channel_id, p.msg_id, p.date, p.text, p.has_media, p.media_type,
+    p.fwd_from, p.link, p.text_hash, p.source_id, p.created_at
+"""
+_POST_SOURCE_COLUMNS = """
+    COALESCE(s.title, c.title) AS channel_title,
+    COALESCE(s.kind, CASE WHEN c.id IS NOT NULL THEN 'telegram' ELSE '' END) AS source_kind,
+    COALESCE(NULLIF(p.category, 'Общее'), s.category, p.category, 'Общее') AS category,
+    COALESCE(s.mode, c.mode, 'core') AS channel_mode
+"""
+_POST_SOURCE_JOINS = """
+    LEFT JOIN channels c ON c.id = p.channel_id
+    LEFT JOIN sources s ON s.id = p.source_id
+"""
+
+
 def unscored(conn, profile_version, since, limit=500):
-    """Посты не старше since, ещё не оценённые в этой версии профиля, по не заглушенным каналам."""
+    """Посты не старше since, ещё не оценённые в этой версии профиля, по активным источникам."""
     return conn.execute(
-        "SELECT p.*, c.title AS channel_title, c.mode AS channel_mode FROM posts p "
-        "JOIN channels c ON c.id = p.channel_id "
-        "LEFT JOIN scores s ON s.post_id = p.id AND s.profile_version = ? "
-        "WHERE s.post_id IS NULL AND c.mode != 'muted' AND p.date >= ? ORDER BY p.date, p.id LIMIT ?",
+        "SELECT " + _POST_COLUMNS + ", " + _POST_SOURCE_COLUMNS + " FROM posts p " + _POST_SOURCE_JOINS +
+        " LEFT JOIN scores sc ON sc.post_id = p.id AND sc.profile_version = ? "
+        "WHERE sc.post_id IS NULL AND COALESCE(s.mode, c.mode, 'core') != 'muted' "
+        "AND p.date >= ? ORDER BY p.date, p.id LIMIT ?",
         (profile_version, since, limit)).fetchall()
 
 
@@ -226,17 +663,17 @@ def set_label(conn, post_id, label, source="digest"):
 def labels(conn, limit=200):
     """Последние метки вместе с текстом поста: примеры для промпта и материал для статистики."""
     return conn.execute(
-        "SELECT l.post_id, l.label, l.source, l.updated_at, p.text, p.link, c.title AS channel_title "
-        "FROM labels l JOIN posts p ON p.id = l.post_id JOIN channels c ON c.id = p.channel_id "
-        "ORDER BY l.updated_at DESC, l.post_id DESC LIMIT ?", (limit,)).fetchall()
+        "SELECT l.post_id, l.label, l.source, l.updated_at, p.text, p.link, " + _POST_SOURCE_COLUMNS +
+        " FROM labels l JOIN posts p ON p.id = l.post_id " + _POST_SOURCE_JOINS +
+        " ORDER BY l.updated_at DESC, l.post_id DESC LIMIT ?", (limit,)).fetchall()
 
 
 def labels_by_sign(conn, label, limit=5):
     """Последние limit меток одного знака (1 = 👍, -1 = 👎) вместе с текстом поста."""
     return conn.execute(
-        "SELECT l.post_id, l.label, l.source, l.updated_at, p.text, p.link, c.title AS channel_title "
-        "FROM labels l JOIN posts p ON p.id = l.post_id JOIN channels c ON c.id = p.channel_id "
-        "WHERE l.label = ? ORDER BY l.updated_at DESC, l.post_id DESC LIMIT ?", (label, limit)).fetchall()
+        "SELECT l.post_id, l.label, l.source, l.updated_at, p.text, p.link, " + _POST_SOURCE_COLUMNS +
+        " FROM labels l JOIN posts p ON p.id = l.post_id " + _POST_SOURCE_JOINS +
+        " WHERE l.label = ? ORDER BY l.updated_at DESC, l.post_id DESC LIMIT ?", (label, limit)).fetchall()
 
 
 def current_profile(conn):
@@ -288,12 +725,36 @@ def candidates(conn, profile, since, low=None):
     """Оценённые в текущей версии профиля посты не старше since, ещё не показанные и без метки.
     low — нижняя граница балла (по умолчанию на 2 ниже порога: чтобы было из чего взять «не уверен»)."""
     return conn.execute(
-        "SELECT p.id, p.text, p.link, p.date, s.score, s.topic, s.summary, c.title AS channel_title "
-        "FROM scores s JOIN posts p ON p.id = s.post_id JOIN channels c ON c.id = p.channel_id "
-        "WHERE s.profile_version = ? AND p.date >= ? AND s.score >= ? "
+        "SELECT p.id, p.text, p.link, p.date, sc.score, sc.topic, sc.summary, " + _POST_SOURCE_COLUMNS +
+        " FROM scores sc JOIN posts p ON p.id = sc.post_id " + _POST_SOURCE_JOINS +
+        " WHERE sc.profile_version = ? AND p.date >= ? AND sc.score >= ? "
         "AND p.id NOT IN (SELECT post_id FROM digest_items) AND p.id NOT IN (SELECT post_id FROM labels) "
-        "ORDER BY s.score DESC, p.date DESC",
+        "ORDER BY sc.score DESC, p.date DESC",
         (profile["version"], since, profile["threshold"] - 2 if low is None else low)).fetchall()
+
+
+def prune_old_posts(conn, keep_days=60, now=None):
+    """Удаляет старые посты без 👍/👎 и их scores/digest_items одной транзакцией.
+
+    Сохранённые человеком метки — долгосрочные примеры для профиля, поэтому связанные с
+    ними старые посты принципиально не затрагиваются.
+    """
+    try:
+        keep_days = int(keep_days)
+    except (TypeError, ValueError):
+        raise ValueError("keep_days должен быть целым числом") from None
+    if keep_days < 0:
+        raise ValueError("keep_days не может быть отрицательным")
+    timestamp = int(time.time()) if now is None else int(now)
+    cutoff = timestamp - keep_days * 86400
+    selected = "SELECT p.id FROM posts p LEFT JOIN labels l ON l.post_id=p.id WHERE p.date < ? AND l.post_id IS NULL"
+    with conn:
+        count = conn.execute(f"SELECT COUNT(*) FROM ({selected})", (cutoff,)).fetchone()[0]
+        if count:
+            conn.execute(f"DELETE FROM scores WHERE post_id IN ({selected})", (cutoff,))
+            conn.execute(f"DELETE FROM digest_items WHERE post_id IN ({selected})", (cutoff,))
+            conn.execute(f"DELETE FROM posts WHERE id IN ({selected})", (cutoff,))
+    return count
 
 
 def create_digest(conn, profile_version):
